@@ -61,8 +61,91 @@ class NamespaceAdmin {
   }
 }
 // clients/ts/src/proto.ts
-var VERSION = 20;
+var VERSION = 21;
 var MIN_VERSION = 19;
+var VERSION_TIMESTAMPS_US = 21;
+var US_THRESHOLD_NUM = 100000000000000;
+var US_THRESHOLD_BIG = 100000000000000n;
+function parseTimestamp(value, legacyIsMs = false) {
+  if (value instanceof Date)
+    return value;
+  if (typeof value === "string") {
+    const s = value.trim();
+    if (s.length === 0)
+      return new Date(0);
+    if (/^-?\d+$/.test(s)) {
+      const n = BigInt(s);
+      const abs = n < 0n ? -n : n;
+      if (abs >= US_THRESHOLD_BIG) {
+        const ms = n >= 0n ? n / 1000n : (n - 999n) / 1000n;
+        return new Date(Number(ms));
+      }
+      return new Date(Number(legacyIsMs ? n : n * 1000n));
+    }
+    const ms = Date.parse(s);
+    return Number.isNaN(ms) ? new Date(0) : new Date(ms);
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value))
+      return new Date(0);
+    if (Math.abs(value) >= US_THRESHOLD_NUM) {
+      return new Date(Math.floor(value / 1000));
+    }
+    return new Date(legacyIsMs ? value : value * 1000);
+  }
+  if (typeof value === "bigint") {
+    const abs = value < 0n ? -value : value;
+    if (abs >= US_THRESHOLD_BIG) {
+      const ms = value >= 0n ? value / 1000n : (value - 999n) / 1000n;
+      return new Date(Number(ms));
+    }
+    return new Date(Number(legacyIsMs ? value : value * 1000n));
+  }
+  return new Date(0);
+}
+function parseOptTimestamp(value, legacyIsMs = false) {
+  if (value === null || value === undefined || value === "" || value === 0 || value === 0n) {
+    return null;
+  }
+  const d = parseTimestamp(value, legacyIsMs);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+function toTimestampDate(input) {
+  if (input instanceof Date) {
+    if (Number.isNaN(input.getTime()))
+      throw new RangeError("invalid timestamp");
+    return input;
+  }
+  if (typeof input === "string") {
+    const ms = Date.parse(input);
+    if (Number.isNaN(ms))
+      throw new RangeError(`invalid timestamp: ${input}`);
+    return new Date(ms);
+  }
+  if (typeof input === "number") {
+    if (!Number.isFinite(input))
+      throw new RangeError(`invalid timestamp: ${input}`);
+    return new Date(Math.trunc(input));
+  }
+  throw new RangeError("invalid timestamp");
+}
+function toUnixMicros(input) {
+  if (typeof input === "string") {
+    const ms = Date.parse(input);
+    if (Number.isNaN(ms))
+      throw new RangeError(`invalid timestamp: ${input}`);
+    const m = /\.(\d+)(?:Z|[+-]\d{2}:?\d{2})?$/i.exec(input.trim());
+    let subMsUs = 0;
+    if (m && m[1] && m[1].length > 3) {
+      subMsUs = Number(m[1].slice(3, 6).padEnd(3, "0"));
+    }
+    return BigInt(Math.floor(ms)) * 1000n + BigInt(subMsUs);
+  }
+  return BigInt(Math.trunc(toTimestampDate(input).getTime())) * 1000n;
+}
+function toRfc3339(input) {
+  return toTimestampDate(input).toISOString();
+}
 var FEAT_SQL_BEGIN = 1n;
 var FEATURES = FEAT_SQL_BEGIN;
 var OP_SYNC = 128;
@@ -130,10 +213,21 @@ function parseKvEvent(msg) {
     return null;
   if (op !== "put" && op !== "delete" && op !== "expire" && op !== "evict")
     return null;
-  if (!/^\d+$/.test(versionRaw) || !/^\d+$/.test(timeRaw))
+  if (!/^\d+$/.test(versionRaw))
     return null;
   const version = BigInt(versionRaw);
-  const time = BigInt(timeRaw);
+  const timeTrimmed = timeRaw.trim();
+  if (timeTrimmed.length === 0)
+    return null;
+  let time;
+  if (/^-?\d+$/.test(timeTrimmed)) {
+    time = parseTimestamp(timeTrimmed, false);
+  } else {
+    const ms = Date.parse(timeTrimmed);
+    if (Number.isNaN(ms))
+      return null;
+    time = new Date(ms);
+  }
   let key;
   const keyTextVal = get(KEY_HEADER);
   if (keyTextVal !== undefined) {
@@ -162,7 +256,7 @@ var DLQ_SUBJECT_HEADER = "ldp-dlq-subject";
 var DLQ_SEQ_HEADER = "ldp-dlq-seq";
 var DLQ_DELIVERIES_HEADER = "ldp-dlq-deliveries";
 var DLQ_MSG_ID_HEADER = "ldp-dlq-msg-id";
-function parseDeadLetterHeaders2(msg) {
+function parseDeadLetterHeaders(msg) {
   const headers = Array.isArray(msg) ? msg : msg.headers;
   const get = (name) => {
     for (let i = 0;i < headers.length; i++) {
@@ -832,17 +926,78 @@ function encodeLock(id, op) {
   }
   return w.frame();
 }
-function encodeTimer(id, op) {
+function encodeTimer(id, op, protoVersion = VERSION) {
   if (op.op === "cancel") {
     return new Writer(12 + op.msgId.length * 3).u8(T_TIMER_REQ).u32(id).u8(2).str(op.msgId).frame();
   }
   if (op.headers.length > 65535)
     throw new RangeError("too many headers");
   const cap = 40 + (op.subject.length + op.reply.length + op.msgId.length) * 3 + op.headers.length * 16 + op.payload.length;
-  return new Writer(cap).u8(T_TIMER_REQ).u32(id).u8(op.sync ? 1 | OP_SYNC : 1).str(op.subject).str(op.reply).str(op.msgId).headers(op.headers).lbytes(op.payload).u64(BigInt(Math.max(0, Math.floor(op.delayMs)))).u64(BigInt(Math.max(0, Math.floor(op.atMs)))).frame();
+  let rawAt = 0n;
+  if (op.at !== null) {
+    const ms = Math.trunc(op.at.getTime());
+    if (protoVersion >= VERSION_TIMESTAMPS_US) {
+      const us = BigInt(ms) * 1000n;
+      rawAt = us === 0n ? 1n : BigInt.asUintN(64, us);
+    } else {
+      rawAt = BigInt(Math.max(1, ms));
+    }
+  }
+  return new Writer(cap).u8(T_TIMER_REQ).u32(id).u8(op.sync ? 1 | OP_SYNC : 1).str(op.subject).str(op.reply).str(op.msgId).headers(op.headers).lbytes(op.payload).u64(BigInt(Math.max(0, Math.floor(op.delayMs)))).u64(rawAt).frame();
 }
 var PING = new Writer(5).u8(T_PING).frame();
 var PONG = new Writer(5).u8(T_PONG).frame();
+
+class DecodedKvEntry {
+  version;
+  _timeMs;
+  headers;
+  value;
+  _timeDate;
+  constructor(version, timeMs, headers, value) {
+    this.version = version;
+    this._timeMs = timeMs;
+    this.headers = headers;
+    this.value = value;
+  }
+  get time() {
+    return this._timeDate ??= new Date(this._timeMs);
+  }
+  static {
+    const desc = Object.getOwnPropertyDescriptor(DecodedKvEntry.prototype, "time");
+    if (desc)
+      Object.defineProperty(DecodedKvEntry.prototype, "time", { ...desc, enumerable: true });
+  }
+}
+
+class DecodedDelivered {
+  seq;
+  _timeMs;
+  deliveries;
+  subject;
+  reply;
+  headers;
+  payload;
+  _timeDate;
+  constructor(seq, timeMs, deliveries, subject, reply, headers, payload) {
+    this.seq = seq;
+    this._timeMs = timeMs;
+    this.deliveries = deliveries;
+    this.subject = subject;
+    if (reply !== undefined)
+      this.reply = reply;
+    this.headers = headers;
+    this.payload = payload;
+  }
+  get time() {
+    return this._timeDate ??= new Date(this._timeMs);
+  }
+  static {
+    const desc = Object.getOwnPropertyDescriptor(DecodedDelivered.prototype, "time");
+    if (desc)
+      Object.defineProperty(DecodedDelivered.prototype, "time", { ...desc, enumerable: true });
+  }
+}
 
 class Reader {
   bytes;
@@ -934,6 +1089,35 @@ class Reader {
     const us = BigInt(hi) << 32n | BigInt(lo);
     const ms = us >= 0n ? Number(us / 1000n) : Number((us - 999n) / 1000n);
     return new Date(ms);
+  }
+  timestampMs(protoVersion = VERSION, legacyIsMs = false) {
+    this.need(8);
+    if (protoVersion >= VERSION_TIMESTAMPS_US) {
+      const hi = this.view.getInt32(this.at);
+      const lo = this.view.getUint32(this.at + 4);
+      this.at += 8;
+      if (hi >= -2097151 && hi <= 2097151) {
+        return Math.floor((hi * 4294967296 + lo) / 1000);
+      }
+      const us = BigInt(hi) << 32n | BigInt(lo);
+      return us >= 0n ? Number(us / 1000n) : Number((us - 999n) / 1000n);
+    }
+    const hi = this.view.getUint32(this.at);
+    const lo = this.view.getUint32(this.at + 4);
+    this.at += 8;
+    if (hi <= 2097151) {
+      const raw = hi * 4294967296 + lo;
+      if (raw >= 100000000000000)
+        return Math.floor(raw / 1000);
+      return legacyIsMs ? raw : raw * 1000;
+    }
+    const raw = BigInt(hi) << 32n | BigInt(lo);
+    if (raw >= 100000000000000n)
+      return Number(raw / 1000n);
+    return Number(legacyIsMs ? raw : raw * 1000n);
+  }
+  timestampDateVersion(protoVersion = VERSION, legacyIsMs = false) {
+    return new Date(this.timestampMs(protoVersion, legacyIsMs));
   }
   f64() {
     this.need(8);
@@ -1044,11 +1228,11 @@ class Reader {
     this.at += n;
     return b;
   }
-  kvEntry() {
-    return { version: this.u64(), time: this.u64(), headers: this.headers(), value: this.lbytes() };
+  kvEntry(protoVersion = VERSION) {
+    return new DecodedKvEntry(this.u64(), this.timestampMs(protoVersion, false), this.headers(), this.lbytes());
   }
 }
-function decode(frame) {
+function decode(frame, protoVersion = VERSION) {
   const r = new Reader(frame);
   const type = r.u8();
   switch (type) {
@@ -1099,7 +1283,7 @@ function decode(frame) {
       if (kind === 0) {
         reply = { kind: "error", code: r.u8(), message: r.str() };
       } else if (kind === 1) {
-        reply = { kind: "value", entry: r.u8() !== 0 ? r.kvEntry() : null };
+        reply = { kind: "value", entry: r.u8() !== 0 ? r.kvEntry(protoVersion) : null };
       } else if (kind === 2) {
         reply = { kind: "version", version: r.u64() };
       } else if (kind === 3) {
@@ -1111,7 +1295,7 @@ function decode(frame) {
         const more = r.u8() !== 0;
         const items = [];
         for (let n = r.count(24);n > 0; n--)
-          items.push({ key: r.shortBytes(), entry: r.kvEntry() });
+          items.push({ key: r.shortBytes(), entry: r.kvEntry(protoVersion) });
         reply = { kind: "entries", items, more };
       } else if (kind === 6) {
         reply = { kind: "incr", value: r.i64(), version: r.u64() };
@@ -1135,16 +1319,13 @@ function decode(frame) {
         const messages = [];
         for (let n = r.u16();n > 0; n--) {
           const seq = r.u64();
-          const time = r.u64();
+          const timeMs = r.timestampMs(protoVersion, false);
           const deliveries = r.u32();
           const subject = r.str();
           const replyTo = r.str();
           const headers = r.headers();
           const payload = r.lbytes();
-          const m = { seq, time, deliveries, subject, headers, payload };
-          if (replyTo)
-            m.reply = replyTo;
-          messages.push(m);
+          messages.push(new DecodedDelivered(seq, timeMs, deliveries, subject, replyTo || undefined, headers, payload));
         }
         reply = hasMissed ? { kind: "messages", missed: [from, to], messages } : { kind: "messages", messages };
       } else if (kind === 3) {
@@ -1158,11 +1339,11 @@ function decode(frame) {
         const count = r.u16();
         const messages = [];
         for (let i = 0;i < count; i++)
-          messages.push(readPeekedMsg(r));
+          messages.push(readPeekedMsg(r, protoVersion));
         reply = { kind: "peeked", first, last, total, bytes, more, messages };
       } else if (kind === 5) {
         const present = r.u8() !== 0;
-        reply = { kind: "message", message: present ? readPeekedMsg(r) : undefined };
+        reply = { kind: "message", message: present ? readPeekedMsg(r, protoVersion) : undefined };
       } else if (kind === 6) {
         reply = { kind: "deleted", deleted: r.u64(), freedBytes: r.u64() };
       } else if (kind === 7) {
@@ -1220,7 +1401,7 @@ function decode(frame) {
               token: r.u64(),
               write: r.u8() !== 0,
               owner: r.str(),
-              since: Number(r.u64()),
+              since: r.timestampDateVersion(protoVersion, true),
               leaseLeftMs: Number(r.u64()),
               session: r.u64()
             });
@@ -1239,7 +1420,7 @@ function decode(frame) {
       if (kind === 0)
         reply = { kind: "error", code: r.u8(), message: r.str() };
       else if (kind === 1)
-        reply = { kind: "delayed", atMs: Number(r.u64()), replaced: r.u8() !== 0 };
+        reply = { kind: "delayed", at: r.timestampDateVersion(protoVersion, true), replaced: r.u8() !== 0 };
       else if (kind === 2)
         reply = { kind: "cancelled", found: r.u8() !== 0 };
       else
@@ -1254,9 +1435,9 @@ function decode(frame) {
       throw new Error(`unknown frame type 0x${type.toString(16)}`);
   }
 }
-function readPeekedMsg(r) {
+function readPeekedMsg(r, protoVersion) {
   const seq = r.u64();
-  const time = r.u64();
+  const time = r.timestampDateVersion(protoVersion, false);
   const subject = r.str();
   const replyTo = r.str();
   const msgId = r.str();
@@ -1753,6 +1934,18 @@ class Reader2 {
     this.pos += 8;
     return Number(v);
   }
+  timestamp(protoVersion = VERSION) {
+    this.ensure(8);
+    if (protoVersion >= VERSION_TIMESTAMPS_US) {
+      const v = this.view.getBigInt64(this.pos, false);
+      this.pos += 8;
+      const ms = v >= 0n ? v / 1000n : (v - 999n) / 1000n;
+      return new Date(Number(ms));
+    }
+    const v = this.view.getBigUint64(this.pos, false);
+    this.pos += 8;
+    return parseTimestamp(v, false);
+  }
   f32() {
     this.ensure(4);
     const v = this.view.getFloat32(this.pos, false);
@@ -1901,9 +2094,9 @@ function getFieldSpecs(r) {
   }
   return out;
 }
-function getCollectionInfo(r) {
+function getCollectionInfo(r, protoVersion) {
   const name = r.vstr();
-  const created = r.u64();
+  const createdAt = r.timestamp(protoVersion);
   const fields = getFieldSpecs(r);
   const documents = r.u64();
   const segments = r.u32();
@@ -1914,7 +2107,7 @@ function getCollectionInfo(r) {
   const unfitExample = r.optVstr();
   return {
     name,
-    created,
+    createdAt,
     fields,
     documents,
     segments,
@@ -2262,7 +2455,7 @@ function encodeDiffSchema(catalog, name, spec) {
   putFieldSpecs(w, spec.fields);
   return w.finish();
 }
-function decodeSearchReply(buf) {
+function decodeSearchReply(buf, protoVersion = VERSION) {
   const r = new Reader2(buf);
   const tag = r.u8();
   switch (tag) {
@@ -2272,15 +2465,15 @@ function decodeSearchReply(buf) {
       const n = r.varuint();
       const collections = new Array(n);
       for (let i = 0;i < n; i++)
-        collections[i] = getCollectionInfo(r);
+        collections[i] = getCollectionInfo(r, protoVersion);
       return { kind: "collections", collections };
     }
     case REPLY_COLLECTION:
-      return { kind: "collection", collection: getCollectionInfo(r) };
+      return { kind: "collection", collection: getCollectionInfo(r, protoVersion) };
     case REPLY_ENSURED: {
       const code = r.u8();
       const applied = code === 0 ? "created" : code === 1 ? "updated" : "unchanged";
-      const collection = getCollectionInfo(r);
+      const collection = getCollectionInfo(r, protoVersion);
       return { kind: "ensured", applied: { applied, collection } };
     }
     case REPLY_DELETED:
@@ -2751,12 +2944,36 @@ class Kv {
     return this.scan({ ...opts, stale: true });
   }
 }
+
+class WrappedKvValue {
+  version;
+  _timeMs;
+  _timeDate;
+  headers;
+  value;
+  constructor(entry) {
+    this.version = entry.version;
+    this._timeMs = entry instanceof DecodedKvEntry ? entry._timeMs : entry.time.getTime();
+    this.headers = entry.headers;
+    this.value = entry.value;
+  }
+  get time() {
+    return this._timeDate ??= new Date(this._timeMs);
+  }
+  static {
+    const desc = Object.getOwnPropertyDescriptor(WrappedKvValue.prototype, "time");
+    if (desc)
+      Object.defineProperty(WrappedKvValue.prototype, "time", { ...desc, enumerable: true });
+  }
+  text() {
+    return text2.decode(this.value);
+  }
+  json() {
+    return JSON.parse(text2.decode(this.value));
+  }
+}
 function wrapKvEntry(entry) {
-  return {
-    ...entry,
-    text: () => text2.decode(entry.value),
-    json: () => JSON.parse(text2.decode(entry.value))
-  };
+  return new WrappedKvValue(entry);
 }
 function dispatchSearchChunk(id, flags, body, pending) {
   const w = pending.get(id);
@@ -2814,7 +3031,7 @@ function parseKvInfo(raw) {
     maxBytes: Number(raw.maxBytes ?? 0),
     whenFull: raw.whenFull === "evict" ? "evict" : "reject",
     publishTo: typeof raw.publishTo === "string" && raw.publishTo.length > 0 ? raw.publishTo : null,
-    created: Number(raw.created ?? 0),
+    createdAt: parseTimestamp(raw.createdAt ?? raw.created, false),
     createdBy: String(raw.createdBy ?? "")
   };
 }
@@ -2865,7 +3082,7 @@ function parseConsumerInfo(raw) {
     rateLimit: parseRateLimit(raw.rateLimit),
     maxInFlight: Number(raw.maxInFlight ?? 0),
     activeFetchers: Number(raw.activeFetchers ?? 0),
-    lastActiveMs: Number(raw.lastActiveMs ?? 0)
+    lastActiveAt: parseOptTimestamp(raw.lastActiveAt ?? raw.lastActiveMs, true)
   };
 }
 function parseConsumerControlsReply(raw) {
@@ -2919,7 +3136,7 @@ function parseQueueInfo(raw) {
     latestPerSubject: Boolean(raw.latestPerSubject),
     maxDeliveries: Number(raw.maxDeliveries ?? 0),
     deadLetterSubject: typeof raw.deadLetterSubject === "string" ? raw.deadLetterSubject : "",
-    created: Number(raw.created ?? 0),
+    createdAt: parseTimestamp(raw.createdAt ?? raw.created, false),
     createdBy: String(raw.createdBy ?? ""),
     health: parseQueueHealth(raw.health),
     statsAvailable: typeof raw.statsAvailable === "boolean" ? raw.statsAvailable : raw.messages !== undefined,
@@ -2939,7 +3156,7 @@ function parseDatabaseInfo(raw) {
     tolerance: parseTolerance(raw.tolerance),
     readReplicas: parseReadReplicas(raw.readReplicas),
     backup: typeof raw.backup === "boolean" ? raw.backup : true,
-    created: Number(raw.created ?? 0),
+    createdAt: parseTimestamp(raw.createdAt ?? raw.created, false),
     createdBy: String(raw.createdBy ?? "")
   };
   if (raw.views === true)
@@ -2951,7 +3168,7 @@ function parseCatalogInfo(raw) {
     name: String(raw.name ?? ""),
     tolerance: parseTolerance(raw.tolerance),
     readReplicas: parseReadReplicas(raw.readReplicas),
-    created: Number(raw.created ?? 0),
+    createdAt: parseTimestamp(raw.createdAt ?? raw.created, false),
     createdBy: String(raw.createdBy ?? "")
   };
 }
@@ -3012,7 +3229,7 @@ function parseOutboxDrop(raw) {
     lsn: Number(raw.lsn ?? 0),
     lane: String(raw.lane ?? ""),
     error: String(raw.error ?? ""),
-    atMs: Number(raw.atMs ?? 0)
+    at: parseTimestamp(raw.at ?? raw.atMs, true)
   };
   if (typeof raw.docId === "string")
     d.docId = raw.docId;
@@ -3190,9 +3407,6 @@ function serializeSchedule(spec) {
     body.paused = spec.paused;
   return body;
 }
-function numOrNull(v) {
-  return typeof v === "number" ? v : null;
-}
 function parseScheduleInfo(raw) {
   const missed = raw.missed === "latest" || raw.missed === "all" ? raw.missed : "skip";
   return {
@@ -3203,12 +3417,12 @@ function parseScheduleInfo(raw) {
     timezone: String(raw.timezone ?? ""),
     missed,
     paused: Boolean(raw.paused),
-    nextMs: numOrNull(raw.nextMs),
+    nextAt: parseOptTimestamp(raw.nextAt ?? raw.nextMs, true),
     fired: Number(raw.fired ?? 0),
     missedTicks: Number(raw.missedTicks ?? 0),
-    lastFiredMs: numOrNull(raw.lastFiredMs),
+    lastFiredAt: parseOptTimestamp(raw.lastFiredAt ?? raw.lastFiredMs, true),
     lastError: typeof raw.lastError === "string" ? raw.lastError : null,
-    created: Number(raw.created ?? 0),
+    createdAt: parseTimestamp(raw.createdAt ?? raw.created, false),
     createdBy: String(raw.createdBy ?? "")
   };
 }
@@ -3451,6 +3665,7 @@ function dispatchSqlChunk(id, kind, body, sqls, sqlStreams) {
 class PeerConn {
   node;
   maxPayload;
+  protocolVersion;
   socket;
   closed = false;
   nextId = 1;
@@ -3463,6 +3678,7 @@ class PeerConn {
   constructor(session, onRoutes, onClose) {
     this.node = session.connected.node;
     this.maxPayload = session.connected.maxPayload;
+    this.protocolVersion = session.connected.version;
     this.socket = session.socket;
     const handle = (frame) => {
       switch (frame.type) {
@@ -3514,7 +3730,7 @@ class PeerConn {
     };
     for (const raw of session.extra) {
       try {
-        handle(decode(raw));
+        handle(decode(raw, this.protocolVersion));
       } catch {
         this.socket.destroy();
       }
@@ -3522,7 +3738,7 @@ class PeerConn {
     this.socket.on("data", (chunk) => {
       try {
         for (const raw of session.splitter.push(chunk))
-          handle(decode(raw));
+          handle(decode(raw, this.protocolVersion));
       } catch {
         this.socket.destroy();
       }
@@ -3686,6 +3902,52 @@ function parseAddr(addr) {
   }
   return { host, port };
 }
+
+class WrappedDeliveredMessage {
+  seq;
+  deliveries;
+  subject;
+  reply;
+  headers;
+  payload;
+  raw;
+  sender;
+  constructor(raw, sender) {
+    this.raw = raw;
+    this.sender = sender;
+    this.seq = raw.seq;
+    this.deliveries = raw.deliveries;
+    this.subject = raw.subject;
+    if (raw.reply !== undefined)
+      this.reply = raw.reply;
+    this.headers = raw.headers;
+    this.payload = raw.payload;
+  }
+  get time() {
+    return this.raw.time;
+  }
+  text() {
+    return text2.decode(this.payload);
+  }
+  header(name) {
+    const lower = name.toLowerCase();
+    return this.headers.find(([n]) => n.toLowerCase() === lower)?.[1];
+  }
+  respond(answer = EMPTY_BYTES, opts) {
+    if (!this.reply)
+      return false;
+    this.sender(this.reply, answer, opts);
+    return true;
+  }
+  deadLetter() {
+    return parseDeadLetterHeaders(this.headers);
+  }
+  static {
+    const desc = Object.getOwnPropertyDescriptor(WrappedDeliveredMessage.prototype, "time");
+    if (desc)
+      Object.defineProperty(WrappedDeliveredMessage.prototype, "time", { ...desc, enumerable: true });
+  }
+}
 function connectOrder(seeds, nodes, pinned, lastGood) {
   const groups = [];
   if (pinned) {
@@ -3744,6 +4006,7 @@ class Client {
   node = "";
   role = "read_only";
   maxPayload = 4 * 1024 * 1024;
+  protocolVersion = VERSION;
   constructor(opts) {
     this.opts = opts;
   }
@@ -3810,21 +4073,7 @@ class Client {
     return { queues: reply.queues, reached: reply.reached };
   }
   wrapDelivered(m) {
-    return {
-      ...m,
-      text: () => text2.decode(m.payload),
-      header: (name) => {
-        const lower = name.toLowerCase();
-        return m.headers.find(([n]) => n.toLowerCase() === lower)?.[1];
-      },
-      respond: (answer = EMPTY_BYTES, opts) => {
-        if (!m.reply)
-          return false;
-        this.publish(m.reply, answer, opts);
-        return true;
-      },
-      deadLetter: () => parseDeadLetterHeaders(m.headers)
-    };
+    return new WrappedDeliveredMessage(m, (subject, answer, opts) => this.publish(subject, answer, opts));
   }
   takeError() {
     const e = this.lastError;
@@ -4003,9 +4252,11 @@ class Client {
         const target = catalog ? this.routeTarget(ROUTE_SEARCH, catalog, isRead) : null;
         const peer = target ? await this.peerFor(target) : null;
         let replyBytes;
+        let replyVersion = this.protocolVersion;
         if (peer) {
           try {
             replyBytes = await peer.searchOp(opBytes);
+            replyVersion = peer.protocolVersion;
           } catch (e) {
             if (!(e instanceof ClosedError) || this.closed)
               throw e;
@@ -4014,7 +4265,7 @@ class Client {
         } else {
           replyBytes = await this.sendPrimarySearchOp(opBytes);
         }
-        const reply = decodeSearchReply(replyBytes);
+        const reply = decodeSearchReply(replyBytes, replyVersion);
         if (reply.kind === "error") {
           const err = new SearchError(reply.error.code, reply.error.message, true);
           if (reply.error.code !== SEARCH_UNAVAILABLE)
@@ -4942,7 +5193,7 @@ class Client {
       throw new RangeError(`payload larger than ${this.maxPayload} bytes`);
     const h = opts.headers;
     const headers = !h ? EMPTY_HEADERS : Array.isArray(h) ? h : Object.entries(h);
-    const at = opts.at === undefined ? 0 : Math.max(1, typeof opts.at === "number" ? opts.at : opts.at.getTime());
+    const at = opts.at === undefined ? null : toTimestampDate(opts.at);
     const reply = await this.timerRequest({
       op: "delay",
       subject,
@@ -4951,12 +5202,12 @@ class Client {
       headers,
       payload: bytes,
       delayMs: Math.max(0, opts.delayMs ?? 0),
-      atMs: at,
+      at,
       sync: Boolean(opts.sync)
     });
     if (reply.kind !== "delayed")
       throw new TimerError("unexpected reply", 0);
-    return { atMs: reply.atMs, replaced: reply.replaced };
+    return { at: reply.at, replaced: reply.replaced };
   }
   async cancelDelayed(msgId) {
     const reply = await this.timerRequest({ op: "cancel", msgId });
@@ -4978,7 +5229,7 @@ class Client {
         const id = this.nextSearch++;
         const reply = await new Promise((resolve, reject) => {
           this.timers.set(id, { resolve, reject });
-          socket.write(encodeTimer(id, op));
+          socket.write(encodeTimer(id, op, this.protocolVersion));
         });
         if (reply.kind !== "error")
           return reply;
@@ -5187,11 +5438,12 @@ class Client {
     this.node = connected.node;
     this.role = connected.role;
     this.maxPayload = connected.maxPayload;
+    this.protocolVersion = connected.version;
     this.known = connected.nodes;
     this.socket = socket;
     for (const raw of extra) {
       try {
-        this.handle(decode(raw));
+        this.handle(decode(raw, this.protocolVersion));
       } catch {
         socket.destroy();
       }
@@ -5199,7 +5451,7 @@ class Client {
     socket.on("data", (chunk) => {
       try {
         for (const frame of splitter.push(chunk))
-          this.handle(decode(frame));
+          this.handle(decode(frame, this.protocolVersion));
       } catch {
         socket.destroy();
       }
@@ -5519,6 +5771,7 @@ export {
   UnreachableError,
   VERSION,
   VERSION_HEADER,
+  VERSION_TIMESTAMPS_US,
   connect,
   connectOrder,
   decodeSearchReply,
@@ -5540,14 +5793,19 @@ export {
   kvErrorKind,
   newInbox,
   parseAddr,
-  parseDeadLetterHeaders2 as parseDeadLetterHeaders,
+  parseDeadLetterHeaders,
   parseKvEvent,
+  parseOptTimestamp,
   parseScheduleInfo,
+  parseTimestamp,
   provisionContainerNames,
   runProvision,
   searchCodeToStatus,
   splitPin,
   statusErrorKind,
   statusToSearchCode,
+  toRfc3339,
+  toTimestampDate,
+  toUnixMicros,
   wholeSecs
 };

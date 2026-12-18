@@ -3,7 +3,7 @@
 // Runtime-neutral (`Uint8Array` + `DataView`) so both server and browser bundles stay clean.
 
 import { LdpError, statusErrorKind } from './errors.ts';
-import { SEARCH_CHUNK_FINAL } from './proto.ts';
+import { SEARCH_CHUNK_FINAL, VERSION, VERSION_TIMESTAMPS_US, parseTimestamp } from './proto.ts';
 
 export const SEARCH_INVALID = 1;
 export const SEARCH_UNAUTHENTICATED = 2;
@@ -128,7 +128,7 @@ export interface CollectionSpec {
 
 export interface CollectionInfo {
   name: string;
-  created: number;
+  createdAt: Date;
   fields: FieldSpec[];
   documents: number;
   segments: number;
@@ -491,6 +491,19 @@ class Reader {
     return Number(v);
   }
 
+  timestamp(protoVersion = VERSION): Date {
+    this.ensure(8);
+    if (protoVersion >= VERSION_TIMESTAMPS_US) {
+      const v = this.view.getBigInt64(this.pos, false);
+      this.pos += 8;
+      const ms = v >= 0n ? v / 1000n : (v - 999n) / 1000n;
+      return new Date(Number(ms));
+    }
+    const v = this.view.getBigUint64(this.pos, false);
+    this.pos += 8;
+    return parseTimestamp(v, false);
+  }
+
   f32(): number {
     this.ensure(4);
     const v = this.view.getFloat32(this.pos, false);
@@ -625,9 +638,9 @@ function getFieldSpecs(r: Reader): FieldSpec[] {
   return out;
 }
 
-function getCollectionInfo(r: Reader): CollectionInfo {
+function getCollectionInfo(r: Reader, protoVersion: number): CollectionInfo {
   const name = r.vstr();
-  const created = r.u64();
+  const createdAt = r.timestamp(protoVersion);
   const fields = getFieldSpecs(r);
   const documents = r.u64();
   const segments = r.u32();
@@ -638,7 +651,7 @@ function getCollectionInfo(r: Reader): CollectionInfo {
   const unfitExample = r.optVstr();
   return {
     name,
-    created,
+    createdAt,
     fields,
     documents,
     segments,
@@ -992,7 +1005,7 @@ export type DecodedSearchReply =
   | { kind: 'multi_search_result'; results: ({ ok: true; result: SearchResult<any> } | { ok: false; error: SearchWireError })[] }
   | { kind: 'schemaDiff'; diff: SchemaDiff };
 
-export function decodeSearchReply(buf: Uint8Array): DecodedSearchReply {
+export function decodeSearchReply(buf: Uint8Array, protoVersion = VERSION): DecodedSearchReply {
   const r = new Reader(buf);
   const tag = r.u8();
   switch (tag) {
@@ -1001,15 +1014,15 @@ export function decodeSearchReply(buf: Uint8Array): DecodedSearchReply {
     case REPLY_COLLECTIONS: {
       const n = r.varuint();
       const collections: CollectionInfo[] = new Array(n);
-      for (let i = 0; i < n; i++) collections[i] = getCollectionInfo(r);
+      for (let i = 0; i < n; i++) collections[i] = getCollectionInfo(r, protoVersion);
       return { kind: 'collections', collections };
     }
     case REPLY_COLLECTION:
-      return { kind: 'collection', collection: getCollectionInfo(r) };
+      return { kind: 'collection', collection: getCollectionInfo(r, protoVersion) };
     case REPLY_ENSURED: {
       const code = r.u8();
       const applied: ResourceApplied = code === 0 ? 'created' : code === 1 ? 'updated' : 'unchanged';
-      const collection = getCollectionInfo(r);
+      const collection = getCollectionInfo(r, protoVersion);
       return { kind: 'ensured', applied: { applied, collection } };
     }
     case REPLY_DELETED:

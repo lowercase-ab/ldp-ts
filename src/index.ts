@@ -51,6 +51,7 @@ import type { Socket } from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
 import {
   type Auth,
+  type DeadLetterMeta,
   type Delivered,
   ERR_AUTH,
   ERR_PERMISSION,
@@ -76,7 +77,9 @@ import {
   type LockReply,
   type TimerOp,
   type TimerReply,
+  type TimestampInput,
   MIN_VERSION,
+  parseDeadLetterHeaders,
   type NodeAddr,
   type PeekedMessage,
   PING,
@@ -112,11 +115,18 @@ import {
   encodeQueue,
   encodeSearch,
   encodeSql,
+  DecodedDelivered,
+  DecodedKvEntry,
   encodeSqlCancel,
   encodeSub,
   encodeTimer,
   encodeUnsub,
   newInbox,
+  parseTimestamp,
+  parseOptTimestamp,
+  toRfc3339,
+  toTimestampDate,
+  toUnixMicros,
 } from './proto.ts';
 import * as sw from './searchwire.ts';
 
@@ -134,6 +144,7 @@ export type {
   Route,
   TimerOp,
   TimerReply,
+  TimestampInput,
   SqlColumn,
   SqlParam,
   SqlResult,
@@ -169,9 +180,15 @@ export {
   DLQ_MSG_ID_HEADER,
   parseKvEvent,
   parseDeadLetterHeaders,
+  parseOptTimestamp,
+  parseTimestamp,
   T_SEARCH_CHUNK,
   TICK_HEADER,
+  toRfc3339,
+  toTimestampDate,
+  toUnixMicros,
   VERSION,
+  VERSION_TIMESTAMPS_US,
   encodeSqlCancel,
   encodeTimer,
   newInbox,
@@ -835,12 +852,40 @@ export class Kv {
   }
 }
 
+class WrappedKvValue implements KvValue {
+  readonly version: bigint;
+  private readonly _timeMs: number;
+  private _timeDate?: Date;
+  readonly headers: Headers;
+  readonly value: Uint8Array;
+
+  constructor(entry: KvEntry) {
+    this.version = entry.version;
+    this._timeMs = entry instanceof DecodedKvEntry ? entry._timeMs : entry.time.getTime();
+    this.headers = entry.headers;
+    this.value = entry.value;
+  }
+
+  get time(): Date {
+    return (this._timeDate ??= new Date(this._timeMs));
+  }
+
+  static {
+    const desc = Object.getOwnPropertyDescriptor(WrappedKvValue.prototype, 'time');
+    if (desc) Object.defineProperty(WrappedKvValue.prototype, 'time', { ...desc, enumerable: true });
+  }
+
+  text(): string {
+    return text.decode(this.value);
+  }
+
+  json<T = unknown>(): T {
+    return JSON.parse(text.decode(this.value)) as T;
+  }
+}
+
 function wrapKvEntry(entry: KvEntry): KvValue {
-  return {
-    ...entry,
-    text: () => text.decode(entry.value),
-    json: () => JSON.parse(text.decode(entry.value)),
-  };
+  return new WrappedKvValue(entry);
 }
 
 /** Generic HTTP-shaped reply used by namespace admin requests (`T_ADMIN_RESP`). */
@@ -919,7 +964,7 @@ export interface KvInfo {
   maxBytes: number;
   whenFull: KvWhenFull;
   publishTo: string | null;
-  created: number;
+  createdAt: Date;
   createdBy: string;
 }
 
@@ -960,7 +1005,7 @@ export interface ConsumerInfo {
   rateLimit: RateLimit | null;
   maxInFlight: number;
   activeFetchers: number;
-  lastActiveMs: number;
+  lastActiveAt: Date | null;
 }
 
 export interface EnsureQueueOptions {
@@ -990,7 +1035,7 @@ export interface QueueInfo {
   latestPerSubject: boolean;
   maxDeliveries: number;
   deadLetterSubject: string;
-  created: number;
+  createdAt: Date;
   createdBy: string;
   health: QueueHealth;
   /** False when the node answering lacked live shard stats for this queue. */
@@ -1026,7 +1071,7 @@ export interface DatabaseInfo {
   /** Whether continuous backups are enabled for this database. */
   backup: boolean;
   views?: boolean;
-  created: number;
+  createdAt: Date;
   createdBy: string;
 }
 
@@ -1046,7 +1091,7 @@ export interface CatalogInfo {
   tolerance: number | null;
   /** Set on the catalog itself (`null`: inherited). */
   readReplicas: ReadReplicasSetting | null;
-  created: number;
+  createdAt: Date;
   createdBy: string;
 }
 
@@ -1077,7 +1122,7 @@ export interface OutboxDrop {
   lane: string;
   docId?: string;
   error: string;
-  atMs: number;
+  at: Date;
 }
 
 export interface OutboxStatus {
@@ -1216,7 +1261,7 @@ function parseKvInfo(raw: Record<string, unknown>): KvInfo {
     maxBytes: Number(raw.maxBytes ?? 0),
     whenFull: raw.whenFull === 'evict' ? 'evict' : 'reject',
     publishTo: typeof raw.publishTo === 'string' && raw.publishTo.length > 0 ? raw.publishTo : null,
-    created: Number(raw.created ?? 0),
+    createdAt: parseTimestamp(raw.createdAt ?? raw.created, false),
     createdBy: String(raw.createdBy ?? ''),
   };
 }
@@ -1266,7 +1311,7 @@ function parseConsumerInfo(raw: Record<string, unknown>): ConsumerInfo {
     rateLimit: parseRateLimit(raw.rateLimit),
     maxInFlight: Number(raw.maxInFlight ?? 0),
     activeFetchers: Number(raw.activeFetchers ?? 0),
-    lastActiveMs: Number(raw.lastActiveMs ?? 0),
+    lastActiveAt: parseOptTimestamp(raw.lastActiveAt ?? raw.lastActiveMs, true),
   };
 }
 
@@ -1321,7 +1366,7 @@ function parseQueueInfo(raw: Record<string, unknown>): QueueInfo {
     latestPerSubject: Boolean(raw.latestPerSubject),
     maxDeliveries: Number(raw.maxDeliveries ?? 0),
     deadLetterSubject: typeof raw.deadLetterSubject === 'string' ? raw.deadLetterSubject : '',
-    created: Number(raw.created ?? 0),
+    createdAt: parseTimestamp(raw.createdAt ?? raw.created, false),
     createdBy: String(raw.createdBy ?? ''),
     health: parseQueueHealth(raw.health),
     statsAvailable: typeof raw.statsAvailable === 'boolean' ? raw.statsAvailable : raw.messages !== undefined,
@@ -1346,7 +1391,7 @@ function parseDatabaseInfo(raw: Record<string, unknown>): DatabaseInfo {
     tolerance: parseTolerance(raw.tolerance),
     readReplicas: parseReadReplicas(raw.readReplicas),
     backup: typeof raw.backup === 'boolean' ? raw.backup : true,
-    created: Number(raw.created ?? 0),
+    createdAt: parseTimestamp(raw.createdAt ?? raw.created, false),
     createdBy: String(raw.createdBy ?? ''),
   };
   if (raw.views === true) info.views = true;
@@ -1358,7 +1403,7 @@ function parseCatalogInfo(raw: Record<string, unknown>): CatalogInfo {
     name: String(raw.name ?? ''),
     tolerance: parseTolerance(raw.tolerance),
     readReplicas: parseReadReplicas(raw.readReplicas),
-    created: Number(raw.created ?? 0),
+    createdAt: parseTimestamp(raw.createdAt ?? raw.created, false),
     createdBy: String(raw.createdBy ?? ''),
   };
 }
@@ -1413,7 +1458,7 @@ function parseOutboxDrop(raw: Record<string, unknown>): OutboxDrop {
     lsn: Number(raw.lsn ?? 0),
     lane: String(raw.lane ?? ''),
     error: String(raw.error ?? ''),
-    atMs: Number(raw.atMs ?? 0),
+    at: parseTimestamp(raw.at ?? raw.atMs, true),
   };
   if (typeof raw.docId === 'string') d.docId = raw.docId;
   return d;
@@ -1634,8 +1679,8 @@ export interface Lock {
 export interface DelayOptions {
   /** Milliseconds from now (default 0). */
   delayMs?: number;
-  /** When to publish instead: a Date or ms since the epoch. */
-  at?: Date | number;
+  /** When to publish instead: a `Date`, RFC 3339 string, or ms since the epoch. */
+  at?: TimestampInput;
   /** A delayed message waiting with this id is replaced; its id when it fires. */
   msgId?: string;
   headers?: Headers | Record<string, string>;
@@ -1644,8 +1689,8 @@ export interface DelayOptions {
 }
 
 export interface DelayedResult {
-  /** When it is due, in ms since the epoch. */
-  atMs: number;
+  /** When it is due. */
+  at: Date;
   /** It replaced a delayed message waiting with the same id. */
   replaced: boolean;
 }
@@ -1677,13 +1722,13 @@ export interface ScheduleInfo {
   timezone: string;
   missed: ScheduleMissed;
   paused: boolean;
-  /** When it fires next (ms since the epoch), or null. */
-  nextMs: number | null;
+  /** When it fires next, or null. */
+  nextAt: Date | null;
   fired: number;
   missedTicks: number;
-  lastFiredMs: number | null;
+  lastFiredAt: Date | null;
   lastError: string | null;
-  created: number;
+  createdAt: Date;
   createdBy: string;
 }
 
@@ -1707,10 +1752,6 @@ function serializeSchedule(spec: ScheduleSpec): Record<string, unknown> {
   return body;
 }
 
-function numOrNull(v: unknown): number | null {
-  return typeof v === 'number' ? v : null;
-}
-
 export function parseScheduleInfo(raw: Record<string, unknown>): ScheduleInfo {
   const missed = raw.missed === 'latest' || raw.missed === 'all' ? raw.missed : 'skip';
   return {
@@ -1721,12 +1762,12 @@ export function parseScheduleInfo(raw: Record<string, unknown>): ScheduleInfo {
     timezone: String(raw.timezone ?? ''),
     missed,
     paused: Boolean(raw.paused),
-    nextMs: numOrNull(raw.nextMs),
+    nextAt: parseOptTimestamp(raw.nextAt ?? raw.nextMs, true),
     fired: Number(raw.fired ?? 0),
     missedTicks: Number(raw.missedTicks ?? 0),
-    lastFiredMs: numOrNull(raw.lastFiredMs),
+    lastFiredAt: parseOptTimestamp(raw.lastFiredAt ?? raw.lastFiredMs, true),
     lastError: typeof raw.lastError === 'string' ? raw.lastError : null,
-    created: Number(raw.created ?? 0),
+    createdAt: parseTimestamp(raw.createdAt ?? raw.created, false),
     createdBy: String(raw.createdBy ?? ''),
   };
 }
@@ -2004,6 +2045,7 @@ function dispatchSqlChunk(
 class PeerConn {
   readonly node: string;
   readonly maxPayload: number;
+  readonly protocolVersion: number;
   private socket: Socket;
   private closed = false;
   private nextId = 1;
@@ -2017,6 +2059,7 @@ class PeerConn {
   constructor(session: Session, onRoutes: (epoch: bigint, routes: Route[]) => void, onClose: () => void) {
     this.node = session.connected.node;
     this.maxPayload = session.connected.maxPayload;
+    this.protocolVersion = session.connected.version;
     this.socket = session.socket;
     const handle = (frame: Frame) => {
       switch (frame.type) {
@@ -2066,14 +2109,14 @@ class PeerConn {
     };
     for (const raw of session.extra) {
       try {
-        handle(decode(raw));
+        handle(decode(raw, this.protocolVersion));
       } catch {
         this.socket.destroy();
       }
     }
     this.socket.on('data', (chunk: Buffer) => {
       try {
-        for (const raw of session.splitter.push(chunk)) handle(decode(raw));
+        for (const raw of session.splitter.push(chunk)) handle(decode(raw, this.protocolVersion));
       } catch {
         this.socket.destroy();
       }
@@ -2246,6 +2289,59 @@ export function parseAddr(addr: string): { host: string; port: number } {
   return { host, port };
 }
 
+class WrappedDeliveredMessage implements DeliveredMessage {
+  readonly seq: bigint;
+  readonly deliveries: number;
+  readonly subject: string;
+  readonly reply?: string;
+  readonly headers: Headers;
+  readonly payload: Uint8Array;
+  private readonly raw: Delivered;
+  private readonly sender: (subject: string, payload: Uint8Array | string, opts?: PublishOptions) => void;
+
+  constructor(
+    raw: Delivered,
+    sender: (subject: string, payload: Uint8Array | string, opts?: PublishOptions) => void,
+  ) {
+    this.raw = raw;
+    this.sender = sender;
+    this.seq = raw.seq;
+    this.deliveries = raw.deliveries;
+    this.subject = raw.subject;
+    if (raw.reply !== undefined) this.reply = raw.reply;
+    this.headers = raw.headers;
+    this.payload = raw.payload;
+  }
+
+  get time(): Date {
+    return this.raw.time;
+  }
+
+  text(): string {
+    return text.decode(this.payload);
+  }
+
+  header(name: string): string | undefined {
+    const lower = name.toLowerCase();
+    return this.headers.find(([n]) => n.toLowerCase() === lower)?.[1];
+  }
+
+  respond(answer: Uint8Array | string = EMPTY_BYTES, opts?: PublishOptions): boolean {
+    if (!this.reply) return false;
+    this.sender(this.reply, answer, opts);
+    return true;
+  }
+
+  deadLetter(): DeadLetterMeta | null {
+    return parseDeadLetterHeaders(this.headers);
+  }
+
+  static {
+    const desc = Object.getOwnPropertyDescriptor(WrappedDeliveredMessage.prototype, 'time');
+    if (desc) Object.defineProperty(WrappedDeliveredMessage.prototype, 'time', { ...desc, enumerable: true });
+  }
+}
+
 /**
  * The addresses to try for a connection: a pinned connection's addresses (one
  * node's) in order; otherwise the known nodes and the seeds in random order,
@@ -2318,6 +2414,7 @@ export class Client {
   node = '';
   role: Role = 'read_only';
   maxPayload = 4 * 1024 * 1024;
+  private protocolVersion = VERSION;
 
   private constructor(private opts: Options) {}
 
@@ -2404,20 +2501,7 @@ export class Client {
 
   /** Wrap a delivered queue message with convenience helpers. */
   wrapDelivered(m: Delivered): DeliveredMessage {
-    return {
-      ...m,
-      text: () => text.decode(m.payload),
-      header: (name) => {
-        const lower = name.toLowerCase();
-        return m.headers.find(([n]) => n.toLowerCase() === lower)?.[1];
-      },
-      respond: (answer = EMPTY_BYTES, opts?: PublishOptions) => {
-        if (!m.reply) return false;
-        this.publish(m.reply, answer, opts);
-        return true;
-      },
-      deadLetter: () => parseDeadLetterHeaders(m.headers),
-    };
+    return new WrappedDeliveredMessage(m, (subject, answer, opts) => this.publish(subject, answer, opts));
   }
 
   /** The last error the server reported, cleared by reading it. */
@@ -2615,9 +2699,11 @@ export class Client {
         const target = catalog ? this.routeTarget(ROUTE_SEARCH, catalog, isRead) : null;
         const peer = target ? await this.peerFor(target) : null;
         let replyBytes: Uint8Array;
+        let replyVersion = this.protocolVersion;
         if (peer) {
           try {
             replyBytes = await peer.searchOp(opBytes);
+            replyVersion = peer.protocolVersion;
           } catch (e) {
             if (!(e instanceof ClosedError) || this.closed) throw e;
             replyBytes = await this.sendPrimarySearchOp(opBytes);
@@ -2625,7 +2711,7 @@ export class Client {
         } else {
           replyBytes = await this.sendPrimarySearchOp(opBytes);
         }
-        const reply = sw.decodeSearchReply(replyBytes);
+        const reply = sw.decodeSearchReply(replyBytes, replyVersion);
         if (reply.kind === 'error') {
           const err = new sw.SearchError(reply.error.code, reply.error.message, true);
           if (reply.error.code !== sw.SEARCH_UNAVAILABLE) throw err;
@@ -3627,7 +3713,7 @@ export class Client {
     if (bytes.length > this.maxPayload) throw new RangeError(`payload larger than ${this.maxPayload} bytes`);
     const h = opts.headers;
     const headers = !h ? EMPTY_HEADERS : Array.isArray(h) ? h : Object.entries(h);
-    const at = opts.at === undefined ? 0 : Math.max(1, typeof opts.at === 'number' ? opts.at : opts.at.getTime());
+    const at = opts.at === undefined ? null : toTimestampDate(opts.at);
     const reply = await this.timerRequest({
       op: 'delay',
       subject,
@@ -3636,11 +3722,11 @@ export class Client {
       headers,
       payload: bytes,
       delayMs: Math.max(0, opts.delayMs ?? 0),
-      atMs: at,
+      at,
       sync: Boolean(opts.sync),
     });
     if (reply.kind !== 'delayed') throw new TimerError('unexpected reply', 0);
-    return { atMs: reply.atMs, replaced: reply.replaced };
+    return { at: reply.at, replaced: reply.replaced };
   }
 
   /** Take back the delayed message waiting with `msgId`: `false` if none was. */
@@ -3662,7 +3748,7 @@ export class Client {
         const id = this.nextSearch++;
         const reply = await new Promise<TimerReply>((resolve, reject) => {
           this.timers.set(id, { resolve, reject });
-          socket.write(encodeTimer(id, op));
+          socket.write(encodeTimer(id, op, this.protocolVersion));
         });
         if (reply.kind !== 'error') return reply;
         if (reply.code !== KV_UNAVAILABLE) throw new TimerError(reply.message, reply.code);
@@ -3882,18 +3968,19 @@ export class Client {
     this.node = connected.node;
     this.role = connected.role;
     this.maxPayload = connected.maxPayload;
+    this.protocolVersion = connected.version;
     this.known = connected.nodes;
     this.socket = socket;
     for (const raw of extra) {
       try {
-        this.handle(decode(raw));
+        this.handle(decode(raw, this.protocolVersion));
       } catch {
         socket.destroy();
       }
     }
     socket.on('data', (chunk: Buffer) => {
       try {
-        for (const frame of splitter.push(chunk)) this.handle(decode(frame));
+        for (const frame of splitter.push(chunk)) this.handle(decode(frame, this.protocolVersion));
       } catch {
         socket.destroy();
       }

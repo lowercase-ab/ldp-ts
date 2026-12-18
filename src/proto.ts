@@ -27,9 +27,103 @@
 //               | u64 delay ms | u64 at ms (0: use the delay)  |  u8 2 (cancel) | str msg id
 //     reply = u8 0 | u8 code | str message  |  u8 1 | u64 at ms | u8 replaced  |  u8 2 | u8 found
 
-export const VERSION = 20;
+export const VERSION = 21;
 /** Oldest binary protocol version this client still speaks. */
 export const MIN_VERSION = 19;
+/** Protocol version that switched wire timestamps from seconds/ms to `i64` UTC microseconds. */
+export const VERSION_TIMESTAMPS_US = 21;
+
+/** Input accepted when specifying a point in time (`Date`, RFC 3339 string, or epoch ms). */
+export type TimestampInput = Date | string | number;
+
+const US_THRESHOLD_NUM = 100_000_000_000_000;
+const US_THRESHOLD_BIG = 100_000_000_000_000n;
+
+/**
+ * Decode an LDP timestamp from RFC 3339 text, numeric epoch microseconds (`>= 1e14`),
+ * or legacy Unix seconds (`legacyIsMs = false`) / milliseconds (`legacyIsMs = true`) into a `Date`.
+ */
+export function parseTimestamp(value: unknown, legacyIsMs = false): Date {
+  if (value instanceof Date) return value;
+  if (typeof value === 'string') {
+    const s = value.trim();
+    if (s.length === 0) return new Date(0);
+    if (/^-?\d+$/.test(s)) {
+      const n = BigInt(s);
+      const abs = n < 0n ? -n : n;
+      if (abs >= US_THRESHOLD_BIG) {
+        const ms = n >= 0n ? n / 1000n : (n - 999n) / 1000n;
+        return new Date(Number(ms));
+      }
+      return new Date(Number(legacyIsMs ? n : n * 1000n));
+    }
+    const ms = Date.parse(s);
+    return Number.isNaN(ms) ? new Date(0) : new Date(ms);
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return new Date(0);
+    if (Math.abs(value) >= US_THRESHOLD_NUM) {
+      return new Date(Math.floor(value / 1000));
+    }
+    return new Date(legacyIsMs ? value : value * 1000);
+  }
+  if (typeof value === 'bigint') {
+    const abs = value < 0n ? -value : value;
+    if (abs >= US_THRESHOLD_BIG) {
+      const ms = value >= 0n ? value / 1000n : (value - 999n) / 1000n;
+      return new Date(Number(ms));
+    }
+    return new Date(Number(legacyIsMs ? value : value * 1000n));
+  }
+  return new Date(0);
+}
+
+/** Decode an optional LDP timestamp (`null` / `undefined` / `""` / `0` becomes `null`). */
+export function parseOptTimestamp(value: unknown, legacyIsMs = false): Date | null {
+  if (value === null || value === undefined || value === '' || value === 0 || value === 0n) {
+    return null;
+  }
+  const d = parseTimestamp(value, legacyIsMs);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+/** Validate and normalize a user-supplied `TimestampInput` (`Date`, RFC 3339 string, or epoch ms) into a `Date`. */
+export function toTimestampDate(input: TimestampInput): Date {
+  if (input instanceof Date) {
+    if (Number.isNaN(input.getTime())) throw new RangeError('invalid timestamp');
+    return input;
+  }
+  if (typeof input === 'string') {
+    const ms = Date.parse(input);
+    if (Number.isNaN(ms)) throw new RangeError(`invalid timestamp: ${input}`);
+    return new Date(ms);
+  }
+  if (typeof input === 'number') {
+    if (!Number.isFinite(input)) throw new RangeError(`invalid timestamp: ${input}`);
+    return new Date(Math.trunc(input));
+  }
+  throw new RangeError('invalid timestamp');
+}
+
+/** Convert a `TimestampInput` to signed UTC microseconds since `1970-01-01T00:00:00Z`. */
+export function toUnixMicros(input: TimestampInput): bigint {
+  if (typeof input === 'string') {
+    const ms = Date.parse(input);
+    if (Number.isNaN(ms)) throw new RangeError(`invalid timestamp: ${input}`);
+    const m = /\.(\d+)(?:Z|[+-]\d{2}:?\d{2})?$/i.exec(input.trim());
+    let subMsUs = 0;
+    if (m && m[1] && m[1].length > 3) {
+      subMsUs = Number(m[1].slice(3, 6).padEnd(3, '0'));
+    }
+    return BigInt(Math.floor(ms)) * 1000n + BigInt(subMsUs);
+  }
+  return BigInt(Math.trunc(toTimestampDate(input).getTime())) * 1000n;
+}
+
+/** Format a `TimestampInput` as a UTC RFC 3339 string. */
+export function toRfc3339(input: TimestampInput): string {
+  return toTimestampDate(input).toISOString();
+}
 /** Capability bit: server supports `SQL_FLAG_BEGIN` (piggybacked `BEGIN` on first SQL statement). */
 export const FEAT_SQL_BEGIN = 1n;
 /** Capability bit: server accepts `T_TRACE` (`0x07`) W3C traceparent prefix frames. */
@@ -83,7 +177,7 @@ export const T_TIMER_REQ = 0x2f;
 export const T_TIMER_RESP = 0x30;
 /** The latest a delayed message can be due: 30 days ahead. */
 export const MAX_DELAY_MS = 30 * 24 * 3600 * 1000;
-/** Header on a delayed or scheduled message: when it was due, in Unix milliseconds. */
+/** Header on a delayed or scheduled message: UTC RFC 3339 timestamp when due (or legacy ms). */
 export const TICK_HEADER = 'ldp-tick';
 /** Header on a scheduled message: the schedule's name. */
 export const SCHEDULE_HEADER = 'ldp-schedule';
@@ -97,7 +191,7 @@ export const KEY_BASE64_HEADER = 'ldp-key-base64';
 export const OP_HEADER = 'ldp-op';
 /** Header carrying the monotonic KV entry version (u64 base-10). */
 export const VERSION_HEADER = 'ldp-version';
-/** Header carrying the mutation timestamp (Unix seconds base-10). */
+/** Header carrying the mutation timestamp (UTC RFC 3339 string, or legacy Unix seconds/microseconds). */
 export const TIME_HEADER = 'ldp-time';
 
 export type KvEventOp = 'put' | 'delete' | 'expire' | 'evict';
@@ -108,8 +202,8 @@ export interface KvEvent {
   keyText(): string;
   op: KvEventOp;
   version: bigint;
-  /** Unix timestamp in seconds when the mutation occurred. */
-  time: bigint;
+  /** UTC timestamp when the mutation occurred. */
+  time: Date;
 }
 
 const kvEventEncoder = new TextEncoder();
@@ -130,9 +224,18 @@ export function parseKvEvent(msg: { headers: Headers } | Headers): KvEvent | nul
   const timeRaw = get(TIME_HEADER);
   if (kv === undefined || op === undefined || versionRaw === undefined || timeRaw === undefined) return null;
   if (op !== 'put' && op !== 'delete' && op !== 'expire' && op !== 'evict') return null;
-  if (!/^\d+$/.test(versionRaw) || !/^\d+$/.test(timeRaw)) return null;
+  if (!/^\d+$/.test(versionRaw)) return null;
   const version = BigInt(versionRaw);
-  const time = BigInt(timeRaw);
+  const timeTrimmed = timeRaw.trim();
+  if (timeTrimmed.length === 0) return null;
+  let time: Date;
+  if (/^-?\d+$/.test(timeTrimmed)) {
+    time = parseTimestamp(timeTrimmed, false);
+  } else {
+    const ms = Date.parse(timeTrimmed);
+    if (Number.isNaN(ms)) return null;
+    time = new Date(ms);
+  }
   let key: Uint8Array;
   const keyTextVal = get(KEY_HEADER);
   if (keyTextVal !== undefined) {
@@ -286,8 +389,8 @@ export const CONTENT_TYPE = 'content-type';
 
 export interface KvEntry {
   version: bigint;
-  /** Unix timestamp in seconds when this entry was written. */
-  time: bigint;
+  /** UTC timestamp when this entry was written. */
+  time: Date;
   headers: Headers;
   value: Uint8Array;
 }
@@ -320,8 +423,8 @@ export type KvReply =
 
 export interface Delivered {
   seq: bigint;
-  /** Unix timestamp in seconds when the message was stored. */
-  time: bigint;
+  /** UTC timestamp when the message was stored. */
+  time: Date;
   deliveries: number;
   subject: string;
   reply?: string;
@@ -331,8 +434,8 @@ export interface Delivered {
 
 export interface PeekedMessage {
   seq: bigint;
-  /** Unix timestamp in seconds when the message was stored. */
-  time: bigint;
+  /** UTC timestamp when the message was stored. */
+  time: Date;
   subject: string;
   reply?: string;
   msgId: string;
@@ -400,7 +503,7 @@ export interface LockHolderInfo {
   token: bigint;
   write: boolean;
   owner: string;
-  since: number;
+  since: Date;
   leaseLeftMs: number;
   session: bigint;
 }
@@ -431,14 +534,14 @@ export type TimerOp =
       headers: Headers;
       payload: Uint8Array;
       delayMs: number;
-      atMs: number;
+      at: Date | null;
       sync: boolean;
     }
   | { op: 'cancel'; msgId: string };
 
 export type TimerReply =
   | { kind: 'error'; code: number; message: string }
-  | { kind: 'delayed'; atMs: number; replaced: boolean }
+  | { kind: 'delayed'; at: Date; replaced: boolean }
   | { kind: 'cancelled'; found: boolean };
 
 export type LockReply =
@@ -1177,12 +1280,22 @@ export function encodeLock(id: number, op: LockOp): Uint8Array {
 }
 
 /** A delayed-publish request, answered by a TIMER_RESP with the same id. */
-export function encodeTimer(id: number, op: TimerOp): Uint8Array {
+export function encodeTimer(id: number, op: TimerOp, protoVersion = VERSION): Uint8Array {
   if (op.op === 'cancel') {
     return new Writer(12 + op.msgId.length * 3).u8(T_TIMER_REQ).u32(id).u8(2).str(op.msgId).frame();
   }
   if (op.headers.length > 0xffff) throw new RangeError('too many headers');
   const cap = 40 + (op.subject.length + op.reply.length + op.msgId.length) * 3 + op.headers.length * 16 + op.payload.length;
+  let rawAt = 0n;
+  if (op.at !== null) {
+    const ms = Math.trunc(op.at.getTime());
+    if (protoVersion >= VERSION_TIMESTAMPS_US) {
+      const us = BigInt(ms) * 1000n;
+      rawAt = us === 0n ? 1n : BigInt.asUintN(64, us);
+    } else {
+      rawAt = BigInt(Math.max(1, ms));
+    }
+  }
   return new Writer(cap)
     .u8(T_TIMER_REQ)
     .u32(id)
@@ -1193,12 +1306,78 @@ export function encodeTimer(id: number, op: TimerOp): Uint8Array {
     .headers(op.headers)
     .lbytes(op.payload)
     .u64(BigInt(Math.max(0, Math.floor(op.delayMs))))
-    .u64(BigInt(Math.max(0, Math.floor(op.atMs))))
+    .u64(rawAt)
     .frame();
 }
 
 export const PING = new Writer(5).u8(T_PING).frame();
 export const PONG = new Writer(5).u8(T_PONG).frame();
+
+/** Zero-alloc KV entry decoded from the wire: converts `_timeMs` into `Date` lazily on first `.time` access. */
+export class DecodedKvEntry implements KvEntry {
+  readonly version: bigint;
+  /** @internal */
+  readonly _timeMs: number;
+  readonly headers: Headers;
+  readonly value: Uint8Array;
+  private _timeDate?: Date;
+
+  constructor(version: bigint, timeMs: number, headers: Headers, value: Uint8Array) {
+    this.version = version;
+    this._timeMs = timeMs;
+    this.headers = headers;
+    this.value = value;
+  }
+
+  get time(): Date {
+    return (this._timeDate ??= new Date(this._timeMs));
+  }
+
+  static {
+    const desc = Object.getOwnPropertyDescriptor(DecodedKvEntry.prototype, 'time');
+    if (desc) Object.defineProperty(DecodedKvEntry.prototype, 'time', { ...desc, enumerable: true });
+  }
+}
+
+/** Zero-alloc delivered queue message decoded from the wire: converts `_timeMs` into `Date` lazily on first `.time` access. */
+export class DecodedDelivered implements Delivered {
+  readonly seq: bigint;
+  /** @internal */
+  readonly _timeMs: number;
+  readonly deliveries: number;
+  readonly subject: string;
+  readonly reply?: string;
+  readonly headers: Headers;
+  readonly payload: Uint8Array;
+  private _timeDate?: Date;
+
+  constructor(
+    seq: bigint,
+    timeMs: number,
+    deliveries: number,
+    subject: string,
+    reply: string | undefined,
+    headers: Headers,
+    payload: Uint8Array,
+  ) {
+    this.seq = seq;
+    this._timeMs = timeMs;
+    this.deliveries = deliveries;
+    this.subject = subject;
+    if (reply !== undefined) this.reply = reply;
+    this.headers = headers;
+    this.payload = payload;
+  }
+
+  get time(): Date {
+    return (this._timeDate ??= new Date(this._timeMs));
+  }
+
+  static {
+    const desc = Object.getOwnPropertyDescriptor(DecodedDelivered.prototype, 'time');
+    if (desc) Object.defineProperty(DecodedDelivered.prototype, 'time', { ...desc, enumerable: true });
+  }
+}
 
 class Reader {
   private view: DataView;
@@ -1285,6 +1464,33 @@ class Reader {
     const us = (BigInt(hi) << 32n) | BigInt(lo);
     const ms = us >= 0n ? Number(us / 1000n) : Number((us - 999n) / 1000n);
     return new Date(ms);
+  }
+  timestampMs(protoVersion = VERSION, legacyIsMs = false): number {
+    this.need(8);
+    if (protoVersion >= VERSION_TIMESTAMPS_US) {
+      const hi = this.view.getInt32(this.at);
+      const lo = this.view.getUint32(this.at + 4);
+      this.at += 8;
+      if (hi >= -2097151 && hi <= 2097151) {
+        return Math.floor((hi * 4294967296 + lo) / 1000);
+      }
+      const us = (BigInt(hi) << 32n) | BigInt(lo);
+      return us >= 0n ? Number(us / 1000n) : Number((us - 999n) / 1000n);
+    }
+    const hi = this.view.getUint32(this.at);
+    const lo = this.view.getUint32(this.at + 4);
+    this.at += 8;
+    if (hi <= 0x1fffff) {
+      const raw = hi * 4294967296 + lo;
+      if (raw >= 100_000_000_000_000) return Math.floor(raw / 1000);
+      return legacyIsMs ? raw : raw * 1000;
+    }
+    const raw = (BigInt(hi) << 32n) | BigInt(lo);
+    if (raw >= 100_000_000_000_000n) return Number(raw / 1000n);
+    return Number(legacyIsMs ? raw : raw * 1000n);
+  }
+  timestampDateVersion(protoVersion = VERSION, legacyIsMs = false): Date {
+    return new Date(this.timestampMs(protoVersion, legacyIsMs));
   }
   f64(): number {
     this.need(8);
@@ -1391,13 +1597,18 @@ class Reader {
     this.at += n;
     return b;
   }
-  kvEntry(): KvEntry {
-    return { version: this.u64(), time: this.u64(), headers: this.headers(), value: this.lbytes() };
+  kvEntry(protoVersion = VERSION): KvEntry {
+    return new DecodedKvEntry(
+      this.u64(),
+      this.timestampMs(protoVersion, false),
+      this.headers(),
+      this.lbytes(),
+    );
   }
 }
 
 /** Decode a frame the server sends, from its type and body. */
-export function decode(frame: Uint8Array): Frame {
+export function decode(frame: Uint8Array, protoVersion = VERSION): Frame {
   const r = new Reader(frame);
   const type = r.u8();
   switch (type) {
@@ -1445,7 +1656,7 @@ export function decode(frame: Uint8Array): Frame {
       if (kind === 0) {
         reply = { kind: 'error', code: r.u8(), message: r.str() };
       } else if (kind === 1) {
-        reply = { kind: 'value', entry: r.u8() !== 0 ? r.kvEntry() : null };
+        reply = { kind: 'value', entry: r.u8() !== 0 ? r.kvEntry(protoVersion) : null };
       } else if (kind === 2) {
         reply = { kind: 'version', version: r.u64() };
       } else if (kind === 3) {
@@ -1455,7 +1666,7 @@ export function decode(frame: Uint8Array): Frame {
       } else if (kind === 5) {
         const more = r.u8() !== 0;
         const items: Array<{ key: Uint8Array; entry: KvEntry }> = [];
-        for (let n = r.count(24); n > 0; n--) items.push({ key: r.shortBytes(), entry: r.kvEntry() });
+        for (let n = r.count(24); n > 0; n--) items.push({ key: r.shortBytes(), entry: r.kvEntry(protoVersion) });
         reply = { kind: 'entries', items, more };
       } else if (kind === 6) {
         reply = { kind: 'incr', value: r.i64(), version: r.u64() };
@@ -1479,15 +1690,13 @@ export function decode(frame: Uint8Array): Frame {
         const messages: Delivered[] = [];
         for (let n = r.u16(); n > 0; n--) {
           const seq = r.u64();
-          const time = r.u64();
+          const timeMs = r.timestampMs(protoVersion, false);
           const deliveries = r.u32();
           const subject = r.str();
           const replyTo = r.str();
           const headers = r.headers();
           const payload = r.lbytes();
-          const m: Delivered = { seq, time, deliveries, subject, headers, payload };
-          if (replyTo) m.reply = replyTo;
-          messages.push(m);
+          messages.push(new DecodedDelivered(seq, timeMs, deliveries, subject, replyTo || undefined, headers, payload));
         }
         reply = hasMissed ? { kind: 'messages', missed: [from, to], messages } : { kind: 'messages', messages };
       } else if (kind === 3) {
@@ -1500,11 +1709,11 @@ export function decode(frame: Uint8Array): Frame {
         const more = r.u8() !== 0;
         const count = r.u16();
         const messages: PeekedMessage[] = [];
-        for (let i = 0; i < count; i++) messages.push(readPeekedMsg(r));
+        for (let i = 0; i < count; i++) messages.push(readPeekedMsg(r, protoVersion));
         reply = { kind: 'peeked', first, last, total, bytes, more, messages };
       } else if (kind === 5) {
         const present = r.u8() !== 0;
-        reply = { kind: 'message', message: present ? readPeekedMsg(r) : undefined };
+        reply = { kind: 'message', message: present ? readPeekedMsg(r, protoVersion) : undefined };
       } else if (kind === 6) {
         reply = { kind: 'deleted', deleted: r.u64(), freedBytes: r.u64() };
       } else if (kind === 7) {
@@ -1556,7 +1765,7 @@ export function decode(frame: Uint8Array): Frame {
               token: r.u64(),
               write: r.u8() !== 0,
               owner: r.str(),
-              since: Number(r.u64()),
+              since: r.timestampDateVersion(protoVersion, true),
               leaseLeftMs: Number(r.u64()),
               session: r.u64(),
             });
@@ -1572,7 +1781,7 @@ export function decode(frame: Uint8Array): Frame {
       const kind = r.u8();
       let reply: TimerReply;
       if (kind === 0) reply = { kind: 'error', code: r.u8(), message: r.str() };
-      else if (kind === 1) reply = { kind: 'delayed', atMs: Number(r.u64()), replaced: r.u8() !== 0 };
+      else if (kind === 1) reply = { kind: 'delayed', at: r.timestampDateVersion(protoVersion, true), replaced: r.u8() !== 0 };
       else if (kind === 2) reply = { kind: 'cancelled', found: r.u8() !== 0 };
       else throw new Error('unknown timer reply');
       return { type: 'timer', id, reply };
@@ -1586,9 +1795,9 @@ export function decode(frame: Uint8Array): Frame {
   }
 }
 
-function readPeekedMsg(r: Reader): PeekedMessage {
+function readPeekedMsg(r: Reader, protoVersion: number): PeekedMessage {
   const seq = r.u64();
-  const time = r.u64();
+  const time = r.timestampDateVersion(protoVersion, false);
   const subject = r.str();
   const replyTo = r.str();
   const msgId = r.str();
