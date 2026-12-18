@@ -108,6 +108,7 @@ export interface KvEvent {
   keyText(): string;
   op: KvEventOp;
   version: bigint;
+  /** Unix timestamp in seconds when the mutation occurred. */
   time: bigint;
 }
 
@@ -285,6 +286,7 @@ export const CONTENT_TYPE = 'content-type';
 
 export interface KvEntry {
   version: bigint;
+  /** Unix timestamp in seconds when this entry was written. */
   time: bigint;
   headers: Headers;
   value: Uint8Array;
@@ -318,6 +320,7 @@ export type KvReply =
 
 export interface Delivered {
   seq: bigint;
+  /** Unix timestamp in seconds when the message was stored. */
   time: bigint;
   deliveries: number;
   subject: string;
@@ -328,6 +331,7 @@ export interface Delivered {
 
 export interface PeekedMessage {
   seq: bigint;
+  /** Unix timestamp in seconds when the message was stored. */
   time: bigint;
   subject: string;
   reply?: string;
