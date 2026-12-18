@@ -29,61 +29,44 @@
 
 export const VERSION = 21;
 /** Oldest binary protocol version this client still speaks. */
-export const MIN_VERSION = 19;
-/** Protocol version that switched wire timestamps from seconds/ms to `i64` UTC microseconds. */
-export const VERSION_TIMESTAMPS_US = 21;
+export const MIN_VERSION = 21;
 
 /** Input accepted when specifying a point in time (`Date`, RFC 3339 string, or epoch ms). */
 export type TimestampInput = Date | string | number;
 
-const US_THRESHOLD_NUM = 100_000_000_000_000;
-const US_THRESHOLD_BIG = 100_000_000_000_000n;
-
 /**
- * Decode an LDP timestamp from RFC 3339 text, numeric epoch microseconds (`>= 1e14`),
- * or legacy Unix seconds (`legacyIsMs = false`) / milliseconds (`legacyIsMs = true`) into a `Date`.
+ * Decode an LDP timestamp from RFC 3339 text or signed Unix microsecond integer into a `Date`.
  */
-export function parseTimestamp(value: unknown, legacyIsMs = false): Date {
+export function parseTimestamp(value: unknown): Date {
   if (value instanceof Date) return value;
   if (typeof value === 'string') {
     const s = value.trim();
     if (s.length === 0) return new Date(0);
     if (/^-?\d+$/.test(s)) {
       const n = BigInt(s);
-      const abs = n < 0n ? -n : n;
-      if (abs >= US_THRESHOLD_BIG) {
-        const ms = n >= 0n ? n / 1000n : (n - 999n) / 1000n;
-        return new Date(Number(ms));
-      }
-      return new Date(Number(legacyIsMs ? n : n * 1000n));
+      const ms = n >= 0n ? n / 1000n : (n - 999n) / 1000n;
+      return new Date(Number(ms));
     }
     const ms = Date.parse(s);
     return Number.isNaN(ms) ? new Date(0) : new Date(ms);
   }
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) return new Date(0);
-    if (Math.abs(value) >= US_THRESHOLD_NUM) {
-      return new Date(Math.floor(value / 1000));
-    }
-    return new Date(legacyIsMs ? value : value * 1000);
+    return new Date(Math.floor(value / 1000));
   }
   if (typeof value === 'bigint') {
-    const abs = value < 0n ? -value : value;
-    if (abs >= US_THRESHOLD_BIG) {
-      const ms = value >= 0n ? value / 1000n : (value - 999n) / 1000n;
-      return new Date(Number(ms));
-    }
-    return new Date(Number(legacyIsMs ? value : value * 1000n));
+    const ms = value >= 0n ? value / 1000n : (value - 999n) / 1000n;
+    return new Date(Number(ms));
   }
   return new Date(0);
 }
 
 /** Decode an optional LDP timestamp (`null` / `undefined` / `""` / `0` becomes `null`). */
-export function parseOptTimestamp(value: unknown, legacyIsMs = false): Date | null {
+export function parseOptTimestamp(value: unknown): Date | null {
   if (value === null || value === undefined || value === '' || value === 0 || value === 0n) {
     return null;
   }
-  const d = parseTimestamp(value, legacyIsMs);
+  const d = parseTimestamp(value);
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
@@ -230,7 +213,7 @@ export function parseKvEvent(msg: { headers: Headers } | Headers): KvEvent | nul
   if (timeTrimmed.length === 0) return null;
   let time: Date;
   if (/^-?\d+$/.test(timeTrimmed)) {
-    time = parseTimestamp(timeTrimmed, false);
+    time = parseTimestamp(timeTrimmed);
   } else {
     const ms = Date.parse(timeTrimmed);
     if (Number.isNaN(ms)) return null;
@@ -1280,7 +1263,7 @@ export function encodeLock(id: number, op: LockOp): Uint8Array {
 }
 
 /** A delayed-publish request, answered by a TIMER_RESP with the same id. */
-export function encodeTimer(id: number, op: TimerOp, protoVersion = VERSION): Uint8Array {
+export function encodeTimer(id: number, op: TimerOp): Uint8Array {
   if (op.op === 'cancel') {
     return new Writer(12 + op.msgId.length * 3).u8(T_TIMER_REQ).u32(id).u8(2).str(op.msgId).frame();
   }
@@ -1288,13 +1271,8 @@ export function encodeTimer(id: number, op: TimerOp, protoVersion = VERSION): Ui
   const cap = 40 + (op.subject.length + op.reply.length + op.msgId.length) * 3 + op.headers.length * 16 + op.payload.length;
   let rawAt = 0n;
   if (op.at !== null) {
-    const ms = Math.trunc(op.at.getTime());
-    if (protoVersion >= VERSION_TIMESTAMPS_US) {
-      const us = BigInt(ms) * 1000n;
-      rawAt = us === 0n ? 1n : BigInt.asUintN(64, us);
-    } else {
-      rawAt = BigInt(Math.max(1, ms));
-    }
+    const us = BigInt(Math.trunc(op.at.getTime())) * 1000n;
+    rawAt = us === 0n ? 1n : BigInt.asUintN(64, us);
   }
   return new Writer(cap)
     .u8(T_TIMER_REQ)
@@ -1465,32 +1443,16 @@ class Reader {
     const ms = us >= 0n ? Number(us / 1000n) : Number((us - 999n) / 1000n);
     return new Date(ms);
   }
-  timestampMs(protoVersion = VERSION, legacyIsMs = false): number {
+  timestampMs(): number {
     this.need(8);
-    if (protoVersion >= VERSION_TIMESTAMPS_US) {
-      const hi = this.view.getInt32(this.at);
-      const lo = this.view.getUint32(this.at + 4);
-      this.at += 8;
-      if (hi >= -2097151 && hi <= 2097151) {
-        return Math.floor((hi * 4294967296 + lo) / 1000);
-      }
-      const us = (BigInt(hi) << 32n) | BigInt(lo);
-      return us >= 0n ? Number(us / 1000n) : Number((us - 999n) / 1000n);
-    }
-    const hi = this.view.getUint32(this.at);
+    const hi = this.view.getInt32(this.at);
     const lo = this.view.getUint32(this.at + 4);
     this.at += 8;
-    if (hi <= 0x1fffff) {
-      const raw = hi * 4294967296 + lo;
-      if (raw >= 100_000_000_000_000) return Math.floor(raw / 1000);
-      return legacyIsMs ? raw : raw * 1000;
+    if (hi >= -2097151 && hi <= 2097151) {
+      return Math.floor((hi * 4294967296 + lo) / 1000);
     }
-    const raw = (BigInt(hi) << 32n) | BigInt(lo);
-    if (raw >= 100_000_000_000_000n) return Number(raw / 1000n);
-    return Number(legacyIsMs ? raw : raw * 1000n);
-  }
-  timestampDateVersion(protoVersion = VERSION, legacyIsMs = false): Date {
-    return new Date(this.timestampMs(protoVersion, legacyIsMs));
+    const us = (BigInt(hi) << 32n) | BigInt(lo);
+    return us >= 0n ? Number(us / 1000n) : Number((us - 999n) / 1000n);
   }
   f64(): number {
     this.need(8);
@@ -1597,10 +1559,10 @@ class Reader {
     this.at += n;
     return b;
   }
-  kvEntry(protoVersion = VERSION): KvEntry {
+  kvEntry(): KvEntry {
     return new DecodedKvEntry(
       this.u64(),
-      this.timestampMs(protoVersion, false),
+      this.timestampMs(),
       this.headers(),
       this.lbytes(),
     );
@@ -1608,7 +1570,7 @@ class Reader {
 }
 
 /** Decode a frame the server sends, from its type and body. */
-export function decode(frame: Uint8Array, protoVersion = VERSION): Frame {
+export function decode(frame: Uint8Array): Frame {
   const r = new Reader(frame);
   const type = r.u8();
   switch (type) {
@@ -1656,7 +1618,7 @@ export function decode(frame: Uint8Array, protoVersion = VERSION): Frame {
       if (kind === 0) {
         reply = { kind: 'error', code: r.u8(), message: r.str() };
       } else if (kind === 1) {
-        reply = { kind: 'value', entry: r.u8() !== 0 ? r.kvEntry(protoVersion) : null };
+        reply = { kind: 'value', entry: r.u8() !== 0 ? r.kvEntry() : null };
       } else if (kind === 2) {
         reply = { kind: 'version', version: r.u64() };
       } else if (kind === 3) {
@@ -1666,7 +1628,7 @@ export function decode(frame: Uint8Array, protoVersion = VERSION): Frame {
       } else if (kind === 5) {
         const more = r.u8() !== 0;
         const items: Array<{ key: Uint8Array; entry: KvEntry }> = [];
-        for (let n = r.count(24); n > 0; n--) items.push({ key: r.shortBytes(), entry: r.kvEntry(protoVersion) });
+        for (let n = r.count(24); n > 0; n--) items.push({ key: r.shortBytes(), entry: r.kvEntry() });
         reply = { kind: 'entries', items, more };
       } else if (kind === 6) {
         reply = { kind: 'incr', value: r.i64(), version: r.u64() };
@@ -1690,7 +1652,7 @@ export function decode(frame: Uint8Array, protoVersion = VERSION): Frame {
         const messages: Delivered[] = [];
         for (let n = r.u16(); n > 0; n--) {
           const seq = r.u64();
-          const timeMs = r.timestampMs(protoVersion, false);
+          const timeMs = r.timestampMs();
           const deliveries = r.u32();
           const subject = r.str();
           const replyTo = r.str();
@@ -1709,11 +1671,11 @@ export function decode(frame: Uint8Array, protoVersion = VERSION): Frame {
         const more = r.u8() !== 0;
         const count = r.u16();
         const messages: PeekedMessage[] = [];
-        for (let i = 0; i < count; i++) messages.push(readPeekedMsg(r, protoVersion));
+        for (let i = 0; i < count; i++) messages.push(readPeekedMsg(r));
         reply = { kind: 'peeked', first, last, total, bytes, more, messages };
       } else if (kind === 5) {
         const present = r.u8() !== 0;
-        reply = { kind: 'message', message: present ? readPeekedMsg(r, protoVersion) : undefined };
+        reply = { kind: 'message', message: present ? readPeekedMsg(r) : undefined };
       } else if (kind === 6) {
         reply = { kind: 'deleted', deleted: r.u64(), freedBytes: r.u64() };
       } else if (kind === 7) {
@@ -1765,7 +1727,7 @@ export function decode(frame: Uint8Array, protoVersion = VERSION): Frame {
               token: r.u64(),
               write: r.u8() !== 0,
               owner: r.str(),
-              since: r.timestampDateVersion(protoVersion, true),
+              since: r.timestampDate(),
               leaseLeftMs: Number(r.u64()),
               session: r.u64(),
             });
@@ -1781,7 +1743,7 @@ export function decode(frame: Uint8Array, protoVersion = VERSION): Frame {
       const kind = r.u8();
       let reply: TimerReply;
       if (kind === 0) reply = { kind: 'error', code: r.u8(), message: r.str() };
-      else if (kind === 1) reply = { kind: 'delayed', at: r.timestampDateVersion(protoVersion, true), replaced: r.u8() !== 0 };
+      else if (kind === 1) reply = { kind: 'delayed', at: r.timestampDate(), replaced: r.u8() !== 0 };
       else if (kind === 2) reply = { kind: 'cancelled', found: r.u8() !== 0 };
       else throw new Error('unknown timer reply');
       return { type: 'timer', id, reply };
@@ -1795,9 +1757,9 @@ export function decode(frame: Uint8Array, protoVersion = VERSION): Frame {
   }
 }
 
-function readPeekedMsg(r: Reader, protoVersion: number): PeekedMessage {
+function readPeekedMsg(r: Reader): PeekedMessage {
   const seq = r.u64();
-  const time = r.timestampDateVersion(protoVersion, false);
+  const time = r.timestampDate();
   const subject = r.str();
   const replyTo = r.str();
   const msgId = r.str();

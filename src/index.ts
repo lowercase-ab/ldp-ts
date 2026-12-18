@@ -188,7 +188,6 @@ export {
   toTimestampDate,
   toUnixMicros,
   VERSION,
-  VERSION_TIMESTAMPS_US,
   encodeSqlCancel,
   encodeTimer,
   newInbox,
@@ -1261,7 +1260,7 @@ function parseKvInfo(raw: Record<string, unknown>): KvInfo {
     maxBytes: Number(raw.maxBytes ?? 0),
     whenFull: raw.whenFull === 'evict' ? 'evict' : 'reject',
     publishTo: typeof raw.publishTo === 'string' && raw.publishTo.length > 0 ? raw.publishTo : null,
-    createdAt: parseTimestamp(raw.createdAt ?? raw.created, false),
+    createdAt: parseTimestamp(raw.createdAt),
     createdBy: String(raw.createdBy ?? ''),
   };
 }
@@ -1311,7 +1310,7 @@ function parseConsumerInfo(raw: Record<string, unknown>): ConsumerInfo {
     rateLimit: parseRateLimit(raw.rateLimit),
     maxInFlight: Number(raw.maxInFlight ?? 0),
     activeFetchers: Number(raw.activeFetchers ?? 0),
-    lastActiveAt: parseOptTimestamp(raw.lastActiveAt ?? raw.lastActiveMs, true),
+    lastActiveAt: parseOptTimestamp(raw.lastActiveAt),
   };
 }
 
@@ -1366,7 +1365,7 @@ function parseQueueInfo(raw: Record<string, unknown>): QueueInfo {
     latestPerSubject: Boolean(raw.latestPerSubject),
     maxDeliveries: Number(raw.maxDeliveries ?? 0),
     deadLetterSubject: typeof raw.deadLetterSubject === 'string' ? raw.deadLetterSubject : '',
-    createdAt: parseTimestamp(raw.createdAt ?? raw.created, false),
+    createdAt: parseTimestamp(raw.createdAt),
     createdBy: String(raw.createdBy ?? ''),
     health: parseQueueHealth(raw.health),
     statsAvailable: typeof raw.statsAvailable === 'boolean' ? raw.statsAvailable : raw.messages !== undefined,
@@ -1391,7 +1390,7 @@ function parseDatabaseInfo(raw: Record<string, unknown>): DatabaseInfo {
     tolerance: parseTolerance(raw.tolerance),
     readReplicas: parseReadReplicas(raw.readReplicas),
     backup: typeof raw.backup === 'boolean' ? raw.backup : true,
-    createdAt: parseTimestamp(raw.createdAt ?? raw.created, false),
+    createdAt: parseTimestamp(raw.createdAt),
     createdBy: String(raw.createdBy ?? ''),
   };
   if (raw.views === true) info.views = true;
@@ -1403,7 +1402,7 @@ function parseCatalogInfo(raw: Record<string, unknown>): CatalogInfo {
     name: String(raw.name ?? ''),
     tolerance: parseTolerance(raw.tolerance),
     readReplicas: parseReadReplicas(raw.readReplicas),
-    createdAt: parseTimestamp(raw.createdAt ?? raw.created, false),
+    createdAt: parseTimestamp(raw.createdAt),
     createdBy: String(raw.createdBy ?? ''),
   };
 }
@@ -1458,7 +1457,7 @@ function parseOutboxDrop(raw: Record<string, unknown>): OutboxDrop {
     lsn: Number(raw.lsn ?? 0),
     lane: String(raw.lane ?? ''),
     error: String(raw.error ?? ''),
-    at: parseTimestamp(raw.at ?? raw.atMs, true),
+    at: parseTimestamp(raw.at),
   };
   if (typeof raw.docId === 'string') d.docId = raw.docId;
   return d;
@@ -1762,12 +1761,12 @@ export function parseScheduleInfo(raw: Record<string, unknown>): ScheduleInfo {
     timezone: String(raw.timezone ?? ''),
     missed,
     paused: Boolean(raw.paused),
-    nextAt: parseOptTimestamp(raw.nextAt ?? raw.nextMs, true),
+    nextAt: parseOptTimestamp(raw.nextAt),
     fired: Number(raw.fired ?? 0),
     missedTicks: Number(raw.missedTicks ?? 0),
-    lastFiredAt: parseOptTimestamp(raw.lastFiredAt ?? raw.lastFiredMs, true),
+    lastFiredAt: parseOptTimestamp(raw.lastFiredAt),
     lastError: typeof raw.lastError === 'string' ? raw.lastError : null,
-    createdAt: parseTimestamp(raw.createdAt ?? raw.created, false),
+    createdAt: parseTimestamp(raw.createdAt),
     createdBy: String(raw.createdBy ?? ''),
   };
 }
@@ -2109,14 +2108,14 @@ class PeerConn {
     };
     for (const raw of session.extra) {
       try {
-        handle(decode(raw, this.protocolVersion));
+        handle(decode(raw));
       } catch {
         this.socket.destroy();
       }
     }
     this.socket.on('data', (chunk: Buffer) => {
       try {
-        for (const raw of session.splitter.push(chunk)) handle(decode(raw, this.protocolVersion));
+        for (const raw of session.splitter.push(chunk)) handle(decode(raw));
       } catch {
         this.socket.destroy();
       }
@@ -2699,11 +2698,9 @@ export class Client {
         const target = catalog ? this.routeTarget(ROUTE_SEARCH, catalog, isRead) : null;
         const peer = target ? await this.peerFor(target) : null;
         let replyBytes: Uint8Array;
-        let replyVersion = this.protocolVersion;
         if (peer) {
           try {
             replyBytes = await peer.searchOp(opBytes);
-            replyVersion = peer.protocolVersion;
           } catch (e) {
             if (!(e instanceof ClosedError) || this.closed) throw e;
             replyBytes = await this.sendPrimarySearchOp(opBytes);
@@ -2711,7 +2708,7 @@ export class Client {
         } else {
           replyBytes = await this.sendPrimarySearchOp(opBytes);
         }
-        const reply = sw.decodeSearchReply(replyBytes, replyVersion);
+        const reply = sw.decodeSearchReply(replyBytes);
         if (reply.kind === 'error') {
           const err = new sw.SearchError(reply.error.code, reply.error.message, true);
           if (reply.error.code !== sw.SEARCH_UNAVAILABLE) throw err;
@@ -3748,7 +3745,7 @@ export class Client {
         const id = this.nextSearch++;
         const reply = await new Promise<TimerReply>((resolve, reject) => {
           this.timers.set(id, { resolve, reject });
-          socket.write(encodeTimer(id, op, this.protocolVersion));
+          socket.write(encodeTimer(id, op));
         });
         if (reply.kind !== 'error') return reply;
         if (reply.code !== KV_UNAVAILABLE) throw new TimerError(reply.message, reply.code);
@@ -3973,14 +3970,14 @@ export class Client {
     this.socket = socket;
     for (const raw of extra) {
       try {
-        this.handle(decode(raw, this.protocolVersion));
+        this.handle(decode(raw));
       } catch {
         socket.destroy();
       }
     }
     socket.on('data', (chunk: Buffer) => {
       try {
-        for (const frame of splitter.push(chunk)) this.handle(decode(frame, this.protocolVersion));
+        for (const frame of splitter.push(chunk)) this.handle(decode(frame));
       } catch {
         socket.destroy();
       }

@@ -62,11 +62,8 @@ class NamespaceAdmin {
 }
 // clients/ts/src/proto.ts
 var VERSION = 21;
-var MIN_VERSION = 19;
-var VERSION_TIMESTAMPS_US = 21;
-var US_THRESHOLD_NUM = 100000000000000;
-var US_THRESHOLD_BIG = 100000000000000n;
-function parseTimestamp(value, legacyIsMs = false) {
+var MIN_VERSION = 21;
+function parseTimestamp(value) {
   if (value instanceof Date)
     return value;
   if (typeof value === "string") {
@@ -75,12 +72,8 @@ function parseTimestamp(value, legacyIsMs = false) {
       return new Date(0);
     if (/^-?\d+$/.test(s)) {
       const n = BigInt(s);
-      const abs = n < 0n ? -n : n;
-      if (abs >= US_THRESHOLD_BIG) {
-        const ms = n >= 0n ? n / 1000n : (n - 999n) / 1000n;
-        return new Date(Number(ms));
-      }
-      return new Date(Number(legacyIsMs ? n : n * 1000n));
+      const ms = n >= 0n ? n / 1000n : (n - 999n) / 1000n;
+      return new Date(Number(ms));
     }
     const ms = Date.parse(s);
     return Number.isNaN(ms) ? new Date(0) : new Date(ms);
@@ -88,26 +81,19 @@ function parseTimestamp(value, legacyIsMs = false) {
   if (typeof value === "number") {
     if (!Number.isFinite(value))
       return new Date(0);
-    if (Math.abs(value) >= US_THRESHOLD_NUM) {
-      return new Date(Math.floor(value / 1000));
-    }
-    return new Date(legacyIsMs ? value : value * 1000);
+    return new Date(Math.floor(value / 1000));
   }
   if (typeof value === "bigint") {
-    const abs = value < 0n ? -value : value;
-    if (abs >= US_THRESHOLD_BIG) {
-      const ms = value >= 0n ? value / 1000n : (value - 999n) / 1000n;
-      return new Date(Number(ms));
-    }
-    return new Date(Number(legacyIsMs ? value : value * 1000n));
+    const ms = value >= 0n ? value / 1000n : (value - 999n) / 1000n;
+    return new Date(Number(ms));
   }
   return new Date(0);
 }
-function parseOptTimestamp(value, legacyIsMs = false) {
+function parseOptTimestamp(value) {
   if (value === null || value === undefined || value === "" || value === 0 || value === 0n) {
     return null;
   }
-  const d = parseTimestamp(value, legacyIsMs);
+  const d = parseTimestamp(value);
   return Number.isNaN(d.getTime()) ? null : d;
 }
 function toTimestampDate(input) {
@@ -221,7 +207,7 @@ function parseKvEvent(msg) {
     return null;
   let time;
   if (/^-?\d+$/.test(timeTrimmed)) {
-    time = parseTimestamp(timeTrimmed, false);
+    time = parseTimestamp(timeTrimmed);
   } else {
     const ms = Date.parse(timeTrimmed);
     if (Number.isNaN(ms))
@@ -926,7 +912,7 @@ function encodeLock(id, op) {
   }
   return w.frame();
 }
-function encodeTimer(id, op, protoVersion = VERSION) {
+function encodeTimer(id, op) {
   if (op.op === "cancel") {
     return new Writer(12 + op.msgId.length * 3).u8(T_TIMER_REQ).u32(id).u8(2).str(op.msgId).frame();
   }
@@ -935,13 +921,8 @@ function encodeTimer(id, op, protoVersion = VERSION) {
   const cap = 40 + (op.subject.length + op.reply.length + op.msgId.length) * 3 + op.headers.length * 16 + op.payload.length;
   let rawAt = 0n;
   if (op.at !== null) {
-    const ms = Math.trunc(op.at.getTime());
-    if (protoVersion >= VERSION_TIMESTAMPS_US) {
-      const us = BigInt(ms) * 1000n;
-      rawAt = us === 0n ? 1n : BigInt.asUintN(64, us);
-    } else {
-      rawAt = BigInt(Math.max(1, ms));
-    }
+    const us = BigInt(Math.trunc(op.at.getTime())) * 1000n;
+    rawAt = us === 0n ? 1n : BigInt.asUintN(64, us);
   }
   return new Writer(cap).u8(T_TIMER_REQ).u32(id).u8(op.sync ? 1 | OP_SYNC : 1).str(op.subject).str(op.reply).str(op.msgId).headers(op.headers).lbytes(op.payload).u64(BigInt(Math.max(0, Math.floor(op.delayMs)))).u64(rawAt).frame();
 }
@@ -1090,34 +1071,16 @@ class Reader {
     const ms = us >= 0n ? Number(us / 1000n) : Number((us - 999n) / 1000n);
     return new Date(ms);
   }
-  timestampMs(protoVersion = VERSION, legacyIsMs = false) {
+  timestampMs() {
     this.need(8);
-    if (protoVersion >= VERSION_TIMESTAMPS_US) {
-      const hi = this.view.getInt32(this.at);
-      const lo = this.view.getUint32(this.at + 4);
-      this.at += 8;
-      if (hi >= -2097151 && hi <= 2097151) {
-        return Math.floor((hi * 4294967296 + lo) / 1000);
-      }
-      const us = BigInt(hi) << 32n | BigInt(lo);
-      return us >= 0n ? Number(us / 1000n) : Number((us - 999n) / 1000n);
-    }
-    const hi = this.view.getUint32(this.at);
+    const hi = this.view.getInt32(this.at);
     const lo = this.view.getUint32(this.at + 4);
     this.at += 8;
-    if (hi <= 2097151) {
-      const raw = hi * 4294967296 + lo;
-      if (raw >= 100000000000000)
-        return Math.floor(raw / 1000);
-      return legacyIsMs ? raw : raw * 1000;
+    if (hi >= -2097151 && hi <= 2097151) {
+      return Math.floor((hi * 4294967296 + lo) / 1000);
     }
-    const raw = BigInt(hi) << 32n | BigInt(lo);
-    if (raw >= 100000000000000n)
-      return Number(raw / 1000n);
-    return Number(legacyIsMs ? raw : raw * 1000n);
-  }
-  timestampDateVersion(protoVersion = VERSION, legacyIsMs = false) {
-    return new Date(this.timestampMs(protoVersion, legacyIsMs));
+    const us = BigInt(hi) << 32n | BigInt(lo);
+    return us >= 0n ? Number(us / 1000n) : Number((us - 999n) / 1000n);
   }
   f64() {
     this.need(8);
@@ -1228,11 +1191,11 @@ class Reader {
     this.at += n;
     return b;
   }
-  kvEntry(protoVersion = VERSION) {
-    return new DecodedKvEntry(this.u64(), this.timestampMs(protoVersion, false), this.headers(), this.lbytes());
+  kvEntry() {
+    return new DecodedKvEntry(this.u64(), this.timestampMs(), this.headers(), this.lbytes());
   }
 }
-function decode(frame, protoVersion = VERSION) {
+function decode(frame) {
   const r = new Reader(frame);
   const type = r.u8();
   switch (type) {
@@ -1283,7 +1246,7 @@ function decode(frame, protoVersion = VERSION) {
       if (kind === 0) {
         reply = { kind: "error", code: r.u8(), message: r.str() };
       } else if (kind === 1) {
-        reply = { kind: "value", entry: r.u8() !== 0 ? r.kvEntry(protoVersion) : null };
+        reply = { kind: "value", entry: r.u8() !== 0 ? r.kvEntry() : null };
       } else if (kind === 2) {
         reply = { kind: "version", version: r.u64() };
       } else if (kind === 3) {
@@ -1295,7 +1258,7 @@ function decode(frame, protoVersion = VERSION) {
         const more = r.u8() !== 0;
         const items = [];
         for (let n = r.count(24);n > 0; n--)
-          items.push({ key: r.shortBytes(), entry: r.kvEntry(protoVersion) });
+          items.push({ key: r.shortBytes(), entry: r.kvEntry() });
         reply = { kind: "entries", items, more };
       } else if (kind === 6) {
         reply = { kind: "incr", value: r.i64(), version: r.u64() };
@@ -1319,7 +1282,7 @@ function decode(frame, protoVersion = VERSION) {
         const messages = [];
         for (let n = r.u16();n > 0; n--) {
           const seq = r.u64();
-          const timeMs = r.timestampMs(protoVersion, false);
+          const timeMs = r.timestampMs();
           const deliveries = r.u32();
           const subject = r.str();
           const replyTo = r.str();
@@ -1339,11 +1302,11 @@ function decode(frame, protoVersion = VERSION) {
         const count = r.u16();
         const messages = [];
         for (let i = 0;i < count; i++)
-          messages.push(readPeekedMsg(r, protoVersion));
+          messages.push(readPeekedMsg(r));
         reply = { kind: "peeked", first, last, total, bytes, more, messages };
       } else if (kind === 5) {
         const present = r.u8() !== 0;
-        reply = { kind: "message", message: present ? readPeekedMsg(r, protoVersion) : undefined };
+        reply = { kind: "message", message: present ? readPeekedMsg(r) : undefined };
       } else if (kind === 6) {
         reply = { kind: "deleted", deleted: r.u64(), freedBytes: r.u64() };
       } else if (kind === 7) {
@@ -1401,7 +1364,7 @@ function decode(frame, protoVersion = VERSION) {
               token: r.u64(),
               write: r.u8() !== 0,
               owner: r.str(),
-              since: r.timestampDateVersion(protoVersion, true),
+              since: r.timestampDate(),
               leaseLeftMs: Number(r.u64()),
               session: r.u64()
             });
@@ -1420,7 +1383,7 @@ function decode(frame, protoVersion = VERSION) {
       if (kind === 0)
         reply = { kind: "error", code: r.u8(), message: r.str() };
       else if (kind === 1)
-        reply = { kind: "delayed", at: r.timestampDateVersion(protoVersion, true), replaced: r.u8() !== 0 };
+        reply = { kind: "delayed", at: r.timestampDate(), replaced: r.u8() !== 0 };
       else if (kind === 2)
         reply = { kind: "cancelled", found: r.u8() !== 0 };
       else
@@ -1435,9 +1398,9 @@ function decode(frame, protoVersion = VERSION) {
       throw new Error(`unknown frame type 0x${type.toString(16)}`);
   }
 }
-function readPeekedMsg(r, protoVersion) {
+function readPeekedMsg(r) {
   const seq = r.u64();
-  const time = r.timestampDateVersion(protoVersion, false);
+  const time = r.timestampDate();
   const subject = r.str();
   const replyTo = r.str();
   const msgId = r.str();
@@ -1934,17 +1897,12 @@ class Reader2 {
     this.pos += 8;
     return Number(v);
   }
-  timestamp(protoVersion = VERSION) {
+  timestamp() {
     this.ensure(8);
-    if (protoVersion >= VERSION_TIMESTAMPS_US) {
-      const v = this.view.getBigInt64(this.pos, false);
-      this.pos += 8;
-      const ms = v >= 0n ? v / 1000n : (v - 999n) / 1000n;
-      return new Date(Number(ms));
-    }
-    const v = this.view.getBigUint64(this.pos, false);
+    const v = this.view.getBigInt64(this.pos, false);
     this.pos += 8;
-    return parseTimestamp(v, false);
+    const ms = v >= 0n ? v / 1000n : (v - 999n) / 1000n;
+    return new Date(Number(ms));
   }
   f32() {
     this.ensure(4);
@@ -2094,9 +2052,9 @@ function getFieldSpecs(r) {
   }
   return out;
 }
-function getCollectionInfo(r, protoVersion) {
+function getCollectionInfo(r) {
   const name = r.vstr();
-  const createdAt = r.timestamp(protoVersion);
+  const createdAt = r.timestamp();
   const fields = getFieldSpecs(r);
   const documents = r.u64();
   const segments = r.u32();
@@ -2455,7 +2413,7 @@ function encodeDiffSchema(catalog, name, spec) {
   putFieldSpecs(w, spec.fields);
   return w.finish();
 }
-function decodeSearchReply(buf, protoVersion = VERSION) {
+function decodeSearchReply(buf) {
   const r = new Reader2(buf);
   const tag = r.u8();
   switch (tag) {
@@ -2465,15 +2423,15 @@ function decodeSearchReply(buf, protoVersion = VERSION) {
       const n = r.varuint();
       const collections = new Array(n);
       for (let i = 0;i < n; i++)
-        collections[i] = getCollectionInfo(r, protoVersion);
+        collections[i] = getCollectionInfo(r);
       return { kind: "collections", collections };
     }
     case REPLY_COLLECTION:
-      return { kind: "collection", collection: getCollectionInfo(r, protoVersion) };
+      return { kind: "collection", collection: getCollectionInfo(r) };
     case REPLY_ENSURED: {
       const code = r.u8();
       const applied = code === 0 ? "created" : code === 1 ? "updated" : "unchanged";
-      const collection = getCollectionInfo(r, protoVersion);
+      const collection = getCollectionInfo(r);
       return { kind: "ensured", applied: { applied, collection } };
     }
     case REPLY_DELETED:
@@ -2779,7 +2737,7 @@ class Consumer {
         return stopped;
       },
       [Symbol.dispose]: stop,
-      async[Symbol.asyncDispose]() {
+      async [Symbol.asyncDispose]() {
         stop();
       }
     };
@@ -3031,7 +2989,7 @@ function parseKvInfo(raw) {
     maxBytes: Number(raw.maxBytes ?? 0),
     whenFull: raw.whenFull === "evict" ? "evict" : "reject",
     publishTo: typeof raw.publishTo === "string" && raw.publishTo.length > 0 ? raw.publishTo : null,
-    createdAt: parseTimestamp(raw.createdAt ?? raw.created, false),
+    createdAt: parseTimestamp(raw.createdAt),
     createdBy: String(raw.createdBy ?? "")
   };
 }
@@ -3082,7 +3040,7 @@ function parseConsumerInfo(raw) {
     rateLimit: parseRateLimit(raw.rateLimit),
     maxInFlight: Number(raw.maxInFlight ?? 0),
     activeFetchers: Number(raw.activeFetchers ?? 0),
-    lastActiveAt: parseOptTimestamp(raw.lastActiveAt ?? raw.lastActiveMs, true)
+    lastActiveAt: parseOptTimestamp(raw.lastActiveAt)
   };
 }
 function parseConsumerControlsReply(raw) {
@@ -3136,7 +3094,7 @@ function parseQueueInfo(raw) {
     latestPerSubject: Boolean(raw.latestPerSubject),
     maxDeliveries: Number(raw.maxDeliveries ?? 0),
     deadLetterSubject: typeof raw.deadLetterSubject === "string" ? raw.deadLetterSubject : "",
-    createdAt: parseTimestamp(raw.createdAt ?? raw.created, false),
+    createdAt: parseTimestamp(raw.createdAt),
     createdBy: String(raw.createdBy ?? ""),
     health: parseQueueHealth(raw.health),
     statsAvailable: typeof raw.statsAvailable === "boolean" ? raw.statsAvailable : raw.messages !== undefined,
@@ -3156,7 +3114,7 @@ function parseDatabaseInfo(raw) {
     tolerance: parseTolerance(raw.tolerance),
     readReplicas: parseReadReplicas(raw.readReplicas),
     backup: typeof raw.backup === "boolean" ? raw.backup : true,
-    createdAt: parseTimestamp(raw.createdAt ?? raw.created, false),
+    createdAt: parseTimestamp(raw.createdAt),
     createdBy: String(raw.createdBy ?? "")
   };
   if (raw.views === true)
@@ -3168,7 +3126,7 @@ function parseCatalogInfo(raw) {
     name: String(raw.name ?? ""),
     tolerance: parseTolerance(raw.tolerance),
     readReplicas: parseReadReplicas(raw.readReplicas),
-    createdAt: parseTimestamp(raw.createdAt ?? raw.created, false),
+    createdAt: parseTimestamp(raw.createdAt),
     createdBy: String(raw.createdBy ?? "")
   };
 }
@@ -3229,7 +3187,7 @@ function parseOutboxDrop(raw) {
     lsn: Number(raw.lsn ?? 0),
     lane: String(raw.lane ?? ""),
     error: String(raw.error ?? ""),
-    at: parseTimestamp(raw.at ?? raw.atMs, true)
+    at: parseTimestamp(raw.at)
   };
   if (typeof raw.docId === "string")
     d.docId = raw.docId;
@@ -3417,12 +3375,12 @@ function parseScheduleInfo(raw) {
     timezone: String(raw.timezone ?? ""),
     missed,
     paused: Boolean(raw.paused),
-    nextAt: parseOptTimestamp(raw.nextAt ?? raw.nextMs, true),
+    nextAt: parseOptTimestamp(raw.nextAt),
     fired: Number(raw.fired ?? 0),
     missedTicks: Number(raw.missedTicks ?? 0),
-    lastFiredAt: parseOptTimestamp(raw.lastFiredAt ?? raw.lastFiredMs, true),
+    lastFiredAt: parseOptTimestamp(raw.lastFiredAt),
     lastError: typeof raw.lastError === "string" ? raw.lastError : null,
-    createdAt: parseTimestamp(raw.createdAt ?? raw.created, false),
+    createdAt: parseTimestamp(raw.createdAt),
     createdBy: String(raw.createdBy ?? "")
   };
 }
@@ -3730,7 +3688,7 @@ class PeerConn {
     };
     for (const raw of session.extra) {
       try {
-        handle(decode(raw, this.protocolVersion));
+        handle(decode(raw));
       } catch {
         this.socket.destroy();
       }
@@ -3738,7 +3696,7 @@ class PeerConn {
     this.socket.on("data", (chunk) => {
       try {
         for (const raw of session.splitter.push(chunk))
-          handle(decode(raw, this.protocolVersion));
+          handle(decode(raw));
       } catch {
         this.socket.destroy();
       }
@@ -4252,11 +4210,9 @@ class Client {
         const target = catalog ? this.routeTarget(ROUTE_SEARCH, catalog, isRead) : null;
         const peer = target ? await this.peerFor(target) : null;
         let replyBytes;
-        let replyVersion = this.protocolVersion;
         if (peer) {
           try {
             replyBytes = await peer.searchOp(opBytes);
-            replyVersion = peer.protocolVersion;
           } catch (e) {
             if (!(e instanceof ClosedError) || this.closed)
               throw e;
@@ -4265,7 +4221,7 @@ class Client {
         } else {
           replyBytes = await this.sendPrimarySearchOp(opBytes);
         }
-        const reply = decodeSearchReply(replyBytes, replyVersion);
+        const reply = decodeSearchReply(replyBytes);
         if (reply.kind === "error") {
           const err = new SearchError(reply.error.code, reply.error.message, true);
           if (reply.error.code !== SEARCH_UNAVAILABLE)
@@ -5229,7 +5185,7 @@ class Client {
         const id = this.nextSearch++;
         const reply = await new Promise((resolve, reject) => {
           this.timers.set(id, { resolve, reject });
-          socket.write(encodeTimer(id, op, this.protocolVersion));
+          socket.write(encodeTimer(id, op));
         });
         if (reply.kind !== "error")
           return reply;
@@ -5443,7 +5399,7 @@ class Client {
     this.socket = socket;
     for (const raw of extra) {
       try {
-        this.handle(decode(raw, this.protocolVersion));
+        this.handle(decode(raw));
       } catch {
         socket.destroy();
       }
@@ -5451,7 +5407,7 @@ class Client {
     socket.on("data", (chunk) => {
       try {
         for (const frame of splitter.push(chunk))
-          this.handle(decode(frame, this.protocolVersion));
+          this.handle(decode(frame));
       } catch {
         socket.destroy();
       }
@@ -5771,7 +5727,6 @@ export {
   UnreachableError,
   VERSION,
   VERSION_HEADER,
-  VERSION_TIMESTAMPS_US,
   connect,
   connectOrder,
   decodeSearchReply,
