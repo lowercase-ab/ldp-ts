@@ -1,6 +1,6 @@
 {
   "name": "ldp",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Client for ldp: the binary protocol over TCP, with node discovery and failover",
   "private": true,
   "license": "UNLICENSED",
