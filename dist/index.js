@@ -1,3 +1,140 @@
+// clients/ts/src/bind.ts
+class Bound {
+  #parts;
+  constructor(parts) {
+    this.#parts = parts;
+  }
+  static is(v) {
+    return typeof v === "object" && v !== null && #parts in v;
+  }
+  static parts(b) {
+    return b.#parts;
+  }
+  get text() {
+    return this.appendTo([]);
+  }
+  get params() {
+    const params = [];
+    this.appendTo(params);
+    return params;
+  }
+  appendTo(params) {
+    let out = "";
+    for (const p of this.#parts)
+      out += "text" in p ? p.text : `$${params.push(p.value)}`;
+    return out;
+  }
+  toString() {
+    throw new TypeError("a bind`…` fragment is not a string: pass it as is, or nest it in another bind`…`");
+  }
+}
+function combine(op, items) {
+  const parts = [];
+  for (const item of items) {
+    if (item === false || item === null || item === undefined)
+      continue;
+    if (!Bound.is(item))
+      throw new TypeError(`bind.${op}() combines bind\`…\` fragments`);
+    parts.push({ text: parts.length === 0 ? "((" : `) ${op} (` }, ...Bound.parts(item));
+  }
+  if (parts.length === 0)
+    return;
+  parts.push({ text: "))" });
+  return new Bound(parts);
+}
+function bindTag(strings, ...values) {
+  if (!Array.isArray(strings) || !Array.isArray(strings.raw)) {
+    throw new TypeError("bind is a template tag: write bind`… ${value} …`, not bind(text)");
+  }
+  const parts = [];
+  for (let i = 0;i < strings.length; i++) {
+    const text = strings[i];
+    if (text === undefined)
+      throw new TypeError("bind: invalid escape sequence in the template");
+    if (/\$\d/.test(text))
+      throw new TypeError("bind: write ${value} where the value goes, not a numbered $1");
+    if (text !== "")
+      parts.push({ text });
+    if (i === values.length)
+      break;
+    const value = values[i];
+    if (Bound.is(value)) {
+      parts.push(...Bound.parts(value));
+      continue;
+    }
+    if (value === undefined)
+      throw new TypeError(`bind: value ${i + 1} is undefined (use null for a null)`);
+    if (text.endsWith("'") && strings[i + 1]?.startsWith("'")) {
+      throw new TypeError(`bind: value ${i + 1} is inside quotes; write \${value} without them`);
+    }
+    parts.push({ value });
+  }
+  return new Bound(parts);
+}
+var bind = Object.assign(bindTag, {
+  and: (...conditions) => combine("and", conditions),
+  or: (...conditions) => {
+    const out = combine("or", conditions);
+    if (!out)
+      throw new TypeError("bind.or() needs at least one condition");
+    return out;
+  },
+  ident: (name) => {
+    if (typeof name !== "string" || name === "" || name.includes("\x00"))
+      throw new TypeError("bind.ident: not a name");
+    return new Bound([{ text: `"${name.replaceAll('"', '""')}"` }]);
+  }
+});
+function subject(strings, ...tokens) {
+  if (!Array.isArray(strings) || !Array.isArray(strings.raw)) {
+    throw new TypeError("subject is a template tag: write subject`… ${token} …`, not subject(text)");
+  }
+  let out = strings[0];
+  for (let i = 0;i < tokens.length; i++)
+    out += subjectToken(tokens[i]) + strings[i + 1];
+  return out;
+}
+function subjectToken(value) {
+  const s = typeof value === "number" || typeof value === "bigint" ? String(value) : value;
+  if (typeof s !== "string" || !/^[^\x00-\x20\x7f.*>]+$/.test(s)) {
+    throw new TypeError(`not one subject token: ${JSON.stringify(s)} (it is empty, or has '.', '*', '>' or whitespace)`);
+  }
+  return s;
+}
+function resolveSql(sql, params = []) {
+  if (typeof sql === "string")
+    return [sql, params];
+  if (!Bound.is(sql))
+    throw new TypeError("SQL must be a string or bind`…`");
+  if (params.length > 0)
+    throw new TypeError("bind`…` carries its own parameters: pass no others with it");
+  return [sql.text, sql.params];
+}
+function resolveQuery(q) {
+  let params;
+  const changed = {};
+  const text = (v, what) => {
+    if (typeof v === "string")
+      return v;
+    if (!Bound.is(v))
+      throw new TypeError(`${what} must be a string or bind\`…\``);
+    changed.params = params ??= [...q.params ?? []];
+    return v.appendTo(params);
+  };
+  if (q.where != null && typeof q.where !== "string")
+    changed.where = text(q.where, "where");
+  if (q.sort?.some((s) => typeof s !== "string"))
+    changed.sort = q.sort.map((s) => text(s, "a sort key"));
+  for (const key of ["include", "join", "link"]) {
+    const list = q[key];
+    const nested = (e) => typeof e === "object" && e.where != null && typeof e.where !== "string";
+    if (list?.some(nested))
+      changed[key] = list.map((e) => nested(e) ? { ...e, where: text(e.where, "where") } : e);
+  }
+  if (params)
+    return { ...q, ...changed };
+  return q;
+}
 // clients/ts/src/provision.ts
 function provisionContainerNames(opts) {
   const namesOf = (v) => !v ? [] : Array.isArray(v) ? [...v] : Object.keys(v);
@@ -2113,7 +2250,8 @@ function putParams(w, params) {
   for (let i = 0;i < arr.length; i++)
     putParam2(w, arr[i]);
 }
-function putSearchQuery(w, q) {
+function putSearchQuery(w, query) {
+  const q = resolveQuery(query);
   let flags = 0;
   if (q.q !== undefined)
     flags |= 1 << 0;
@@ -2364,7 +2502,8 @@ function encodeDeleteDoc(catalog, collection, id) {
   w.vstr(id);
   return w.finish();
 }
-function encodeDeleteWhere(catalog, collection, opts) {
+function encodeDeleteWhere(catalog, collection, request) {
+  const opts = resolveQuery(request);
   const w = new Writer2(160);
   w.u8(OP_DELETE_WHERE);
   w.vstr(catalog);
@@ -4726,7 +4865,8 @@ class Client {
       return false;
     throw new ResourceError(answer.status, extractAnswerError(answer));
   }
-  async sql(database, sql, params = [], opts) {
+  async sql(database, query, values, opts) {
+    const [sql, params] = resolveSql(query, values);
     const deadline = Date.now() + 8000;
     let wait = 50;
     for (;; ) {
@@ -4768,7 +4908,8 @@ class Client {
       this.socket.write(frame);
     });
   }
-  sqlStream(database, sql, params = [], opts) {
+  sqlStream(database, query, values, opts) {
+    const [sql, params] = resolveSql(query, values);
     const client = this;
     const stale = Boolean(opts?.stale) && opts?.session === undefined;
     const minLsn = opts?.minLsn;
@@ -4863,7 +5004,7 @@ class Client {
       }
     };
   }
-  sqlStreamStale(database, sql, params = [], opts) {
+  sqlStreamStale(database, sql, params, opts) {
     return this.sqlStream(database, sql, params, { stale: true, minLsn: opts?.minLsn });
   }
   async kvRequest(name, op, stale) {
@@ -5669,6 +5810,7 @@ class CollectionHandle {
 }
 var connect = Client.connect;
 export {
+  Bound,
   CONTENT_TYPE,
   CatalogHandle,
   Client,
@@ -5727,6 +5869,7 @@ export {
   UnreachableError,
   VERSION,
   VERSION_HEADER,
+  bind,
   connect,
   connectOrder,
   decodeSearchReply,
@@ -5759,6 +5902,8 @@ export {
   splitPin,
   statusErrorKind,
   statusToSearchCode,
+  subject,
+  subjectToken,
   toRfc3339,
   toTimestampDate,
   toUnixMicros,

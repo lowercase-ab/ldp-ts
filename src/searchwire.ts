@@ -2,6 +2,7 @@
 // Matches `ldp/crates/client/src/searchwire.rs` byte-for-byte.
 // Runtime-neutral (`Uint8Array` + `DataView`) so both server and browser bundles stay clean.
 
+import { type Bound, resolveQuery } from './bind.ts';
 import { LdpError, statusErrorKind } from './errors.ts';
 import { SEARCH_CHUNK_FINAL } from './proto.ts';
 
@@ -163,13 +164,13 @@ export type IncludeSpec =
   | string
   | {
       field: string;
-      where?: string;
+      where?: string | Bound;
       fields?: readonly string[];
     };
 
 export interface JoinSpec {
   collection: string;
-  where?: string;
+  where?: string | Bound;
   fields?: readonly string[];
 }
 
@@ -188,16 +189,16 @@ export interface LinkSpec {
   from: string;
   to?: string;
   as?: string;
-  where?: string;
+  where?: string | Bound;
   fields?: readonly string[];
 }
 
 export interface SearchQuery {
   q?: string;
   queryBy?: readonly string[];
-  where?: string;
+  where?: string | Bound;
   params?: readonly SearchParam[];
-  sort?: readonly string[];
+  sort?: readonly (string | Bound)[];
   vector?: VectorQuery;
   include?: readonly IncludeSpec[];
   exclude?: readonly string[];
@@ -276,7 +277,7 @@ export interface SearchWireError {
 }
 
 export interface DeleteWhereOptions {
-  where?: string;
+  where?: string | Bound;
   params?: readonly SearchParam[];
   q?: string;
   queryBy?: readonly string[];
@@ -695,7 +696,8 @@ function putParams(w: Writer, params: readonly SearchParam[] | undefined): void 
   for (let i = 0; i < arr.length; i++) putParam(w, arr[i]!);
 }
 
-function putSearchQuery(w: Writer, q: SearchQuery): void {
+function putSearchQuery(w: Writer, query: SearchQuery): void {
+  const q = resolveQuery(query);
   let flags = 0;
   if (q.q !== undefined) flags |= 1 << 0;
   if (q.queryBy && q.queryBy.length > 0) flags |= 1 << 1;
@@ -725,7 +727,7 @@ function putSearchQuery(w: Writer, q: SearchQuery): void {
   }
   if (q.include && q.include.length > 0) {
     w.varuint(q.include.length);
-    for (const inc of q.include as readonly IncludeSpec[]) {
+    for (const inc of q.include) {
       if (typeof inc === 'string') {
         w.u8(0);
         w.vstr(inc);
@@ -740,7 +742,7 @@ function putSearchQuery(w: Writer, q: SearchQuery): void {
   if (q.exclude && q.exclude.length > 0) w.vstrs(q.exclude);
   if (q.join && q.join.length > 0) {
     w.varuint(q.join.length);
-    for (const j of q.join as readonly (string | JoinSpec)[]) {
+    for (const j of q.join) {
       if (typeof j === 'string') {
         w.vstr(j);
         w.optVstr(undefined);
@@ -927,8 +929,9 @@ export function encodeDeleteDoc(catalog: string, collection: string, id: string)
 export function encodeDeleteWhere(
   catalog: string,
   collection: string,
-  opts: { where?: string; params?: readonly SearchParam[]; q?: string; queryBy?: readonly string[] },
+  request: { where?: string | Bound; params?: readonly SearchParam[]; q?: string; queryBy?: readonly string[] },
 ): Uint8Array {
+  const opts = resolveQuery(request);
   const w = new Writer(160);
   w.u8(OP_DELETE_WHERE);
   w.vstr(catalog);

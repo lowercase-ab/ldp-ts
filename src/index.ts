@@ -6,6 +6,8 @@
 // directly in 0 hops (falling back to 1-hop server forwarding if a peer is not
 // directly reachable yet).
 
+import { type Bound, resolveSql } from './bind.ts';
+export { bind, Bound, type OptionalBound, subject, subjectToken } from './bind.ts';
 import { NamespaceAdmin } from './provision.ts';
 export { NamespaceAdmin, provisionContainerNames, runProvision, type ProvisionOptions, type ProvisionReport } from './provision.ts';
 import {
@@ -3299,7 +3301,8 @@ export class Client {
    * to the database's primary (or round-robin across voters & read replicas
    * when `opts.stale` is true and no `session` is open).
    */
-  async sql(database: string, sql: string, params: readonly SqlParam[] = [], opts?: SqlOptions): Promise<SqlAnswer> {
+  async sql(database: string, query: string | Bound, values?: readonly SqlParam[], opts?: SqlOptions): Promise<SqlAnswer> {
+    const [sql, params] = resolveSql(query, values);
     const deadline = Date.now() + 8_000;
     let wait = 50;
     for (;;) {
@@ -3343,7 +3346,8 @@ export class Client {
    * single rows arrive as 1-row batches). Breaking out of `for await` or calling
    * `stream.cancel()` sends `T_SQL_CANCEL`.
    */
-  sqlStream(database: string, sql: string, params: readonly SqlParam[] = [], opts?: SqlOptions): SqlStream {
+  sqlStream(database: string, query: string | Bound, values?: readonly SqlParam[], opts?: SqlOptions): SqlStream {
+    const [sql, params] = resolveSql(query, values);
     const client = this;
     const stale = Boolean(opts?.stale) && opts?.session === undefined;
     const minLsn = opts?.minLsn;
@@ -3439,8 +3443,8 @@ export class Client {
   /** Shorthand for a streaming stale read on `database` routed across voting and read replicas. */
   sqlStreamStale(
     database: string,
-    sql: string,
-    params: readonly SqlParam[] = [],
+    sql: string | Bound,
+    params?: readonly SqlParam[],
     opts?: { minLsn?: number | bigint },
   ): SqlStream {
     return this.sqlStream(database, sql, params, { stale: true, minLsn: opts?.minLsn });
