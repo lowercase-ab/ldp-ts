@@ -51,6 +51,18 @@ export {
 } from './errors.ts';
 import type { Socket } from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
+
+const nowMs = (): number => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+
+function pathSegment(s: string): string {
+  if (s === '.' || s === '..' || s.includes('\0')) {
+    throw new LdpError(`'${s}' cannot be used as a name or id in a path segment`, 'invalid');
+  }
+  return encodeURIComponent(s);
+}
+
+class InFlightDisconnectError extends ClosedError {}
+
 import {
   type Auth,
   type DeadLetterMeta,
@@ -441,6 +453,7 @@ export interface DeleteResult {
 export interface PurgeOptions {
   beforeSeq?: bigint | number;
   subject?: string;
+  all?: boolean;
   limit?: number;
 }
 
@@ -2126,7 +2139,7 @@ class PeerConn {
     this.socket.on('close', () => {
       if (this.closed) return;
       this.closed = true;
-      const err = new ClosedError('peer disconnected');
+      const err = new InFlightDisconnectError('peer disconnected');
       for (const w of this.searches.values()) w.reject(err);
       this.searches.clear();
       for (const w of this.sqls.values()) w.reject(err);
@@ -2487,15 +2500,19 @@ export class Client {
     if (bytes.length > this.maxPayload) throw new RangeError(`payload larger than ${this.maxPayload} bytes`);
     const h = opts?.headers;
     const headers = !h ? EMPTY_HEADERS : Array.isArray(h) ? h : Object.entries(h);
-    const reply = await this.queueRequest('', {
-      op: 'publish',
-      subject,
-      reply: opts?.reply,
-      msgId: opts?.msgId,
-      headers,
-      payload: bytes,
-      sync: opts?.sync,
-    });
+    const reply = await this.queueRequest(
+      '',
+      {
+        op: 'publish',
+        subject,
+        reply: opts?.reply,
+        msgId: opts?.msgId,
+        headers,
+        payload: bytes,
+        sync: opts?.sync,
+      },
+      Boolean(opts?.msgId),
+    );
     if (reply.kind !== 'stored') throw new QueueError('unexpected reply', 0);
     return { queues: reply.queues, reached: reply.reached };
   }
@@ -2691,7 +2708,7 @@ export class Client {
     retryMs = 8_000,
   ): Promise<sw.DecodedSearchReply> {
     if (this.closed) throw new ClosedError('the client is closed');
-    const deadline = Date.now() + retryMs;
+    const deadline = nowMs() + retryMs;
     let wait = 50;
     for (;;) {
       if (this.closed) throw new ClosedError('the client is closed');
@@ -2704,6 +2721,7 @@ export class Client {
           try {
             replyBytes = await peer.searchOp(opBytes);
           } catch (e) {
+            if (e instanceof InFlightDisconnectError && !repeatable) throw new UnknownError('disconnected');
             if (!(e instanceof ClosedError) || this.closed) throw e;
             replyBytes = await this.sendPrimarySearchOp(opBytes);
           }
@@ -2719,13 +2737,14 @@ export class Client {
           return reply;
         }
       } catch (e) {
+        if (e instanceof InFlightDisconnectError && !repeatable) throw new UnknownError('disconnected');
         if (e instanceof ClosedError && !this.closed && repeatable) {
-          retryErr = e;
+          retryErr = e instanceof InFlightDisconnectError ? new ClosedError(e.message) : e;
         } else {
-          throw e;
+          throw e instanceof InFlightDisconnectError ? new ClosedError(e.message) : e;
         }
       }
-      if (this.closed || Date.now() + wait > deadline) {
+      if (this.closed || nowMs() + wait > deadline) {
         throw retryErr ?? new ClosedError('disconnected');
       }
       await new Promise((r) => setTimeout(r, wait));
@@ -2836,7 +2855,7 @@ export class Client {
     collection: string,
     doc: Uint8Array | string | object,
   ): Promise<T> {
-    const reply = await this.sendSearchOp(catalog, sw.encodeUpsertDoc(catalog, collection, doc), false, true);
+    const reply = await this.sendSearchOp(catalog, sw.encodeUpsertDoc(catalog, collection, doc), false, false);
     if (reply.kind !== 'doc') throw new sw.SearchError(500, `unexpected search reply: ${reply.kind}`);
     return JSON.parse(text.decode(reply.raw)) as T;
   }
@@ -2893,7 +2912,7 @@ export class Client {
         catalog,
         sw.encodeImportDocs(catalog, collection, serialized.slice(start, end)),
         false,
-        true,
+        false,
       );
       if (reply.kind !== 'import_result') throw new sw.SearchError(500, `unexpected search reply: ${reply.kind}`);
       for (const item of reply.results) all.push(item);
@@ -2908,9 +2927,15 @@ export class Client {
    */
   async adminRequest(method: string, path: string, body?: unknown, timeoutMs?: number): Promise<AdminAnswer> {
     const upper = method.toUpperCase();
+    const repeatable =
+      upper === 'GET' ||
+      upper === 'HEAD' ||
+      upper === 'PUT' ||
+      upper === 'DELETE' ||
+      (upper === 'POST' && (path.endsWith('/describe') || path.endsWith('/wait')));
     const bytes = body === undefined ? EMPTY_BYTES : utf8.encode(typeof body === 'string' ? body : JSON.stringify(body));
     const retryMs = timeoutMs !== undefined ? Math.max(10_000, timeoutMs) : 10_000;
-    const deadline = Date.now() + retryMs;
+    const deadline = nowMs() + retryMs;
     let wait = 50;
     for (;;) {
       if (this.closed) throw new ClosedError('the client is closed');
@@ -2929,10 +2954,11 @@ export class Client {
         if (answer.status !== 503) return answer;
         failure = new ResourceError(answer.status, extractAnswerError(answer));
       } catch (e) {
+        if (e instanceof InFlightDisconnectError && !repeatable) throw new UnknownError('disconnected');
         if (this.closed || !(e instanceof ClosedError)) throw e;
-        failure = e;
+        failure = e instanceof InFlightDisconnectError ? new ClosedError(e.message) : e;
       }
-      if (Date.now() + wait > deadline) throw failure;
+      if (nowMs() + wait > deadline) throw failure;
       await new Promise((r) => setTimeout(r, wait));
       wait = Math.min(wait * 2, 500);
     }
@@ -2949,14 +2975,14 @@ export class Client {
 
   /** Inspect live outbox backlog, lane delivery metrics, and recent drops for a SQL database. */
   async outboxStatus(database: string): Promise<OutboxStatus> {
-    const answer = await this.adminRequest('GET', `/databases/${encodeURIComponent(database)}/outbox`);
+    const answer = await this.adminRequest('GET', `/databases/${pathSegment(database)}/outbox`);
     if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
     return parseOutboxStatus((answer.json() ?? {}) as Record<string, unknown>);
   }
 
   /** Inspect live `CREATE SYNC` status and schema compatibility diagnostics for a SQL database. */
   async syncStatus(database: string): Promise<SyncsStatus> {
-    const answer = await this.adminRequest('GET', `/databases/${encodeURIComponent(database)}/syncs`);
+    const answer = await this.adminRequest('GET', `/databases/${pathSegment(database)}/syncs`);
     if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
     return parseSyncsStatus((answer.json() ?? {}) as Record<string, unknown>);
   }
@@ -2971,7 +2997,7 @@ export class Client {
     const timeoutMs = opts?.timeoutMs !== undefined ? opts.timeoutMs + 5_000 : undefined;
     const answer = await this.adminRequest(
       'POST',
-      `/databases/${encodeURIComponent(database)}/outbox/wait`,
+      `/databases/${pathSegment(database)}/outbox/wait`,
       serializeWaitOutbox(opts),
       timeoutMs,
     );
@@ -2984,7 +3010,7 @@ export class Client {
     const timeoutMs = opts?.timeoutMs !== undefined ? opts.timeoutMs + 5_000 : undefined;
     const answer = await this.adminRequest(
       'POST',
-      `/databases/${encodeURIComponent(database)}/syncs/${encodeURIComponent(sync)}/wait`,
+      `/databases/${pathSegment(database)}/syncs/${pathSegment(sync)}/wait`,
       serializeWaitSync(opts),
       timeoutMs,
     );
@@ -3007,7 +3033,7 @@ export class Client {
     if (opts?.maxBytes !== undefined) payload.maxBytes = opts.maxBytes;
     if (opts?.whenFull !== undefined) payload.whenFull = opts.whenFull;
     if (opts?.publishTo !== undefined) payload.publishTo = opts.publishTo;
-    const answer = await this.adminRequest('PUT', `/kvs/${encodeURIComponent(name)}`, payload);
+    const answer = await this.adminRequest('PUT', `/kvs/${pathSegment(name)}`, payload);
     if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
     const data = answer.json() as Record<string, unknown>;
     return { applied: parseApplied(data.applied), kv: parseKvInfo((data.kv ?? {}) as Record<string, unknown>) };
@@ -3023,7 +3049,7 @@ export class Client {
 
   /** Delete a key-value from this namespace (`true` if deleted, `false` if absent). */
   async _deleteKv(name: string): Promise<boolean> {
-    const answer = await this.adminRequest('DELETE', `/kvs/${encodeURIComponent(name)}`);
+    const answer = await this.adminRequest('DELETE', `/kvs/${pathSegment(name)}`);
     if (answer.ok) return true;
     if (answer.status === 404) return false;
     throw new ResourceError(answer.status, extractAnswerError(answer));
@@ -3051,7 +3077,7 @@ export class Client {
       payload.rateLimit = opts.rateLimit === null ? null : serializeRateLimit(opts.rateLimit);
     }
     if (opts.maxInFlight !== undefined) payload.maxInFlight = Math.max(0, Math.trunc(opts.maxInFlight));
-    const answer = await this.adminRequest('PUT', `/queues/${encodeURIComponent(name)}`, payload);
+    const answer = await this.adminRequest('PUT', `/queues/${pathSegment(name)}`, payload);
     if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
     const data = answer.json() as Record<string, unknown>;
     return { applied: parseApplied(data.applied), queue: parseQueueInfo((data.queue ?? {}) as Record<string, unknown>) };
@@ -3060,7 +3086,7 @@ export class Client {
   /** Fetch live metadata and consumer metrics for a single queue (`null` if absent). */
   async getQueue(name: string): Promise<QueueInfo | null> {
     assertQueueSeg('queue', name);
-    const answer = await this.adminRequest('GET', `/queues/${encodeURIComponent(name)}`);
+    const answer = await this.adminRequest('GET', `/queues/${pathSegment(name)}`);
     if (answer.status === 404) return null;
     if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
     const data = answer.json() as Record<string, unknown>;
@@ -3077,7 +3103,7 @@ export class Client {
 
   /** Delete a queue from this namespace (`true` if deleted, `false` if absent). */
   async _deleteQueue(name: string): Promise<boolean> {
-    const answer = await this.adminRequest('DELETE', `/queues/${encodeURIComponent(name)}`);
+    const answer = await this.adminRequest('DELETE', `/queues/${pathSegment(name)}`);
     if (answer.ok) return true;
     if (answer.status === 404) return false;
     throw new ResourceError(answer.status, extractAnswerError(answer));
@@ -3173,7 +3199,7 @@ export class Client {
   /** @internal */
   async _setQueueControls(queue: string, controls: QueueControls): Promise<QueueInfo> {
     assertQueueSeg('queue', queue);
-    const answer = await this.adminRequest('PATCH', `/queues/${encodeURIComponent(queue)}/controls`, serializeQueueControls(controls));
+    const answer = await this.adminRequest('PATCH', `/queues/${pathSegment(queue)}/controls`, serializeQueueControls(controls));
     if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
     const data = answer.json() as Record<string, unknown>;
     return parseQueueInfo((data.queue ?? data) as Record<string, unknown>);
@@ -3182,7 +3208,7 @@ export class Client {
   /** @internal */
   async _queuePauseAction(queue: string, action: 'pause' | 'resume'): Promise<QueueInfo> {
     assertQueueSeg('queue', queue);
-    const answer = await this.adminRequest('POST', `/queues/${encodeURIComponent(queue)}/${action}`);
+    const answer = await this.adminRequest('POST', `/queues/${pathSegment(queue)}/${action}`);
     if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
     const data = answer.json() as Record<string, unknown>;
     return parseQueueInfo((data.queue ?? data) as Record<string, unknown>);
@@ -3194,7 +3220,7 @@ export class Client {
     assertQueueSeg('consumer', consumer);
     const answer = await this.adminRequest(
       'PATCH',
-      `/queues/${encodeURIComponent(queue)}/consumers/${encodeURIComponent(consumer)}/controls`,
+      `/queues/${pathSegment(queue)}/consumers/${pathSegment(consumer)}/controls`,
       serializeQueueControls(controls),
     );
     if (!answer.ok) {
@@ -3211,7 +3237,7 @@ export class Client {
     assertQueueSeg('consumer', consumer);
     const answer = await this.adminRequest(
       'POST',
-      `/queues/${encodeURIComponent(queue)}/consumers/${encodeURIComponent(consumer)}/${action}`,
+      `/queues/${pathSegment(queue)}/consumers/${pathSegment(consumer)}/${action}`,
     );
     if (!answer.ok) {
       const msg = extractAnswerError(answer);
@@ -3227,7 +3253,7 @@ export class Client {
     assertQueueSeg('consumer', consumer);
     const answer = await this.adminRequest(
       'DELETE',
-      `/queues/${encodeURIComponent(queue)}/consumers/${encodeURIComponent(consumer)}`,
+      `/queues/${pathSegment(queue)}/consumers/${pathSegment(consumer)}`,
     );
     if (answer.status === 404) return false;
     if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
@@ -3241,7 +3267,7 @@ export class Client {
     if (opts?.tolerance !== undefined) payload.tolerance = opts.tolerance;
     if (opts?.readReplicas !== undefined) payload.readReplicas = opts.readReplicas;
     if (opts?.backup !== undefined) payload.backup = opts.backup;
-    const answer = await this.adminRequest('PUT', `/databases/${encodeURIComponent(name)}`, payload);
+    const answer = await this.adminRequest('PUT', `/databases/${pathSegment(name)}`, payload);
     if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
     const data = answer.json() as Record<string, unknown>;
     return {
@@ -3260,7 +3286,7 @@ export class Client {
 
   /** Delete a SQL database from this namespace (`true` if deleted, `false` if absent). */
   async _deleteDatabase(name: string): Promise<boolean> {
-    const answer = await this.adminRequest('DELETE', `/databases/${encodeURIComponent(name)}`);
+    const answer = await this.adminRequest('DELETE', `/databases/${pathSegment(name)}`);
     if (answer.ok) return true;
     if (answer.status === 404) return false;
     throw new ResourceError(answer.status, extractAnswerError(answer));
@@ -3271,7 +3297,7 @@ export class Client {
     const payload: Record<string, unknown> = {};
     if (opts?.tolerance !== undefined) payload.tolerance = opts.tolerance;
     if (opts?.readReplicas !== undefined) payload.readReplicas = opts.readReplicas;
-    const answer = await this.adminRequest('PUT', `/catalogs/${encodeURIComponent(name)}`, payload);
+    const answer = await this.adminRequest('PUT', `/catalogs/${pathSegment(name)}`, payload);
     if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
     const data = answer.json() as Record<string, unknown>;
     return {
@@ -3290,7 +3316,7 @@ export class Client {
 
   /** Delete a search catalog from this namespace (`true` if deleted, `false` if absent). */
   async _deleteCatalog(name: string): Promise<boolean> {
-    const answer = await this.adminRequest('DELETE', `/catalogs/${encodeURIComponent(name)}`);
+    const answer = await this.adminRequest('DELETE', `/catalogs/${pathSegment(name)}`);
     if (answer.ok) return true;
     if (answer.status === 404) return false;
     throw new ResourceError(answer.status, extractAnswerError(answer));
@@ -3303,14 +3329,15 @@ export class Client {
    */
   async sql(database: string, query: string | Bound, values?: readonly SqlParam[], opts?: SqlOptions): Promise<SqlAnswer> {
     const [sql, params] = resolveSql(query, values);
-    const deadline = Date.now() + 8_000;
+    const deadline = nowMs() + 8_000;
     let wait = 50;
     for (;;) {
       try {
         return await this.sqlOnce(database, sql, params, opts);
       } catch (e) {
+        if (e instanceof InFlightDisconnectError) throw new UnknownError('disconnected');
         const refused = e instanceof SqlError && e.code === '57P03' && e.status === 503;
-        if (!refused || opts?.session !== undefined || this.closed || Date.now() + wait > deadline) throw e;
+        if (!refused || opts?.session !== undefined || this.closed || nowMs() + wait > deadline) throw e;
       }
       await new Promise((r) => setTimeout(r, wait));
       wait = Math.min(wait * 2, 500);
@@ -3327,6 +3354,7 @@ export class Client {
       try {
         return await peer.sql(database, sql, params, opts?.session, stale, minLsn);
       } catch (e) {
+        if (e instanceof InFlightDisconnectError) throw new UnknownError('disconnected');
         if (!(e instanceof ClosedError) || opts?.session !== undefined || this.closed) throw e;
       }
     }
@@ -3366,7 +3394,7 @@ export class Client {
     };
 
     async function* iterate(): AsyncIterableIterator<SqlRowBatch> {
-      const deadline = Date.now() + 8_000;
+      const deadline = nowMs() + 8_000;
       let wait = 50;
       let yieldedAny = false;
       try {
@@ -3413,8 +3441,9 @@ export class Client {
           } catch (e) {
             active = null;
             if (cancelled) return;
+            if (e instanceof InFlightDisconnectError) throw new UnknownError('disconnected');
             const refused = e instanceof SqlError && e.code === '57P03' && e.status === 503;
-            if (yieldedAny || !refused || opts?.session !== undefined || client.closed || Date.now() + wait > deadline) {
+            if (yieldedAny || !refused || opts?.session !== undefined || client.closed || nowMs() + wait > deadline) {
               throw e;
             }
           }
@@ -3452,7 +3481,8 @@ export class Client {
 
   /** Internal key-value request routed directly to leader or round-robin reader. */
   async kvRequest(name: string, op: KvOp, stale: boolean): Promise<KvReply> {
-    const deadline = Date.now() + 8_000;
+    const repeatable = op.op === 'get' || op.op === 'scan';
+    const deadline = nowMs() + 8_000;
     let wait = 50;
     for (;;) {
       if (this.closed) throw new ClosedError('the client is closed');
@@ -3472,13 +3502,16 @@ export class Client {
           });
         }
       } catch (e) {
-        if (!(e instanceof ClosedError) || this.closed || Date.now() + wait > deadline) throw e;
+        if (e instanceof InFlightDisconnectError && !repeatable) throw new UnknownError('disconnected');
+        if (!(e instanceof ClosedError) || this.closed || nowMs() + wait > deadline) {
+          throw e instanceof InFlightDisconnectError ? new ClosedError(e.message) : e;
+        }
         await new Promise((r) => setTimeout(r, wait));
         wait = Math.min(wait * 2, 500);
         continue;
       }
       if (reply.kind !== 'error') return reply;
-      if ((reply.code === KV_UNAVAILABLE || reply.code === KV_MOVED) && Date.now() + wait <= deadline) {
+      if ((reply.code === KV_UNAVAILABLE || reply.code === KV_MOVED) && nowMs() + wait <= deadline) {
         await new Promise((r) => setTimeout(r, wait));
         wait = Math.min(wait * 2, 500);
         continue;
@@ -3489,7 +3522,7 @@ export class Client {
 
   /** Internal queue request routed directly to the queue leader when known. */
   async queueRequest(queue: string, op: QueueOp, repeatable = true): Promise<QueueReply> {
-    const deadline = Date.now() + 8_000;
+    const deadline = nowMs() + 8_000;
     let wait = 50;
     for (;;) {
       if (this.closed) throw new ClosedError('the client is closed');
@@ -3509,13 +3542,16 @@ export class Client {
           });
         }
       } catch (e) {
-        if (!(e instanceof ClosedError) || !repeatable || this.closed || Date.now() + wait > deadline) throw e;
+        if (e instanceof InFlightDisconnectError && !repeatable) throw new UnknownError('disconnected');
+        if (!(e instanceof ClosedError) || !repeatable || this.closed || nowMs() + wait > deadline) {
+          throw e instanceof InFlightDisconnectError ? new ClosedError(e.message) : e;
+        }
         await new Promise((r) => setTimeout(r, wait));
         wait = Math.min(wait * 2, 500);
         continue;
       }
       if (reply.kind !== 'error') return reply;
-      if ((reply.code === KV_UNAVAILABLE || reply.code === KV_MOVED) && Date.now() + wait <= deadline) {
+      if ((reply.code === KV_UNAVAILABLE || reply.code === KV_MOVED) && nowMs() + wait <= deadline) {
         await new Promise((r) => setTimeout(r, wait));
         wait = Math.min(wait * 2, 500);
         continue;
@@ -3547,7 +3583,8 @@ export class Client {
     const effectiveLease = reply.leaseMs;
     let lost = false;
     let closed = false;
-    let renewed = Date.now();
+    let renewing = false;
+    let expiresAt = nowMs() + effectiveLease;
     const listeners = new Set<() => void>();
     const markLost = () => {
       if (lost) return;
@@ -3557,23 +3594,35 @@ export class Client {
       for (const fn of listeners) fn();
       listeners.clear();
     };
+    const isLost = () => {
+      if (!lost && nowMs() >= expiresAt) markLost();
+      return lost;
+    };
     const timer = setInterval(async () => {
-      if (closed || lost) return;
+      if (closed || lost || renewing) return;
+      if (nowMs() >= expiresAt) {
+        markLost();
+        return;
+      }
+      renewing = true;
+      const attemptAt = nowMs();
       try {
         await this.lockRequest({ op: 'renewSession', id }, true);
-        renewed = Date.now();
+        if (!lost && !closed) expiresAt = attemptAt + effectiveLease;
       } catch (e) {
-        if ((e instanceof LockError && e.code === LOCK_NOT_FOUND) || Date.now() - renewed >= effectiveLease) markLost();
+        if ((e instanceof LockError && e.code === LOCK_NOT_FOUND) || nowMs() >= expiresAt) markLost();
+      } finally {
+        renewing = false;
       }
     }, Math.max(1, Math.floor(effectiveLease / 3)));
     (timer as { unref?: () => void }).unref?.();
     return {
       id,
       get lost() {
-        return lost;
+        return isLost();
       },
       lock: async (name: string, lockOpts: SessionLockOptions = {}): Promise<Lock | null> => {
-        if (lost || closed) throw new LockError('the lock session is not active', LOCK_NOT_FOUND);
+        if (isLost() || closed) throw new LockError('the lock session is not active', LOCK_NOT_FOUND);
         const full: LockOptions =
           lockOpts.mode === 'read'
             ? { mode: 'read', leaseMs: effectiveLease, waitMs: lockOpts.waitMs, owner: lockOpts.owner ?? owner }
@@ -3596,13 +3645,13 @@ export class Client {
           name,
           token: r.token,
           get lost() {
-            return lost;
+            return isLost();
           },
           release: async () => {
             if (released) return;
             released = true;
             if (lockOpts.onLost) listeners.delete(cb);
-            if (lost) return;
+            if (isLost()) return;
             try {
               await this.lockRequest({ op: 'release', name, token: r.token }, true);
             } catch (e) {
@@ -3627,7 +3676,8 @@ export class Client {
   private held(name: string, token: bigint, leaseMs: number, onLost?: () => void): Lock {
     let lost = false;
     let released = false;
-    let renewed = Date.now();
+    let renewing = false;
+    let expiresAt = nowMs() + leaseMs;
     const markLost = () => {
       if (lost || released) return;
       lost = true;
@@ -3635,12 +3685,20 @@ export class Client {
       onLost?.();
     };
     const timer = setInterval(async () => {
-      if (released || lost) return;
+      if (released || lost || renewing) return;
+      if (nowMs() >= expiresAt) {
+        markLost();
+        return;
+      }
+      renewing = true;
+      const attemptAt = nowMs();
       try {
         await this.lockRequest({ op: 'renew', name, token }, true);
-        renewed = Date.now();
+        if (!lost && !released) expiresAt = attemptAt + leaseMs;
       } catch (e) {
-        if ((e instanceof LockError && e.code === LOCK_NOT_FOUND) || Date.now() - renewed >= leaseMs) markLost();
+        if ((e instanceof LockError && e.code === LOCK_NOT_FOUND) || nowMs() >= expiresAt) markLost();
+      } finally {
+        renewing = false;
       }
     }, Math.max(1, Math.floor(leaseMs / 3)));
     (timer as { unref?: () => void }).unref?.();
@@ -3648,6 +3706,7 @@ export class Client {
       name,
       token,
       get lost() {
+        if (!lost && !released && nowMs() >= expiresAt) markLost();
         return lost;
       },
       release: async () => {
@@ -3664,7 +3723,8 @@ export class Client {
   }
 
   private async lockRequest(op: LockOp, repeatable: boolean): Promise<LockReply> {
-    const deadline = Date.now() + 20_000;
+    const canRepeat = repeatable || (op.op !== 'acquire' && op.op !== 'openSession');
+    const deadline = nowMs() + 20_000;
     let backoff = 50;
     for (;;) {
       let retry: Error;
@@ -3676,11 +3736,11 @@ export class Client {
         }
         retry = new LockError(reply.message, reply.code);
       } catch (e) {
+        if (e instanceof InFlightDisconnectError && !canRepeat) throw new UnknownError('disconnected');
         if (!(e instanceof ClosedError) || this.closed) throw e;
-        if (!repeatable) throw new ClosedError('disconnected before the lock was answered');
-        retry = e;
+        retry = e instanceof InFlightDisconnectError ? new ClosedError(e.message) : e;
       }
-      if (Date.now() + backoff > deadline) throw retry;
+      if (nowMs() + backoff > deadline) throw retry;
       await new Promise((resolve) => setTimeout(resolve, backoff));
       backoff = Math.min(backoff * 2, 500);
     }
@@ -3738,7 +3798,8 @@ export class Client {
   }
 
   private async timerRequest(op: TimerOp): Promise<TimerReply> {
-    const deadline = Date.now() + 10_000;
+    const repeatable = op.op === 'cancel' || (op.op === 'delay' && op.msgId.length > 0);
+    const deadline = nowMs() + 10_000;
     let backoff = 50;
     for (;;) {
       if (this.closed) throw new ClosedError('the client is closed');
@@ -3755,10 +3816,11 @@ export class Client {
         if (reply.code !== KV_UNAVAILABLE) throw new TimerError(reply.message, reply.code);
         retry = new TimerError(reply.message, reply.code);
       } catch (e) {
+        if (e instanceof InFlightDisconnectError && !repeatable) throw new UnknownError('disconnected');
         if (!(e instanceof ClosedError) || this.closed) throw e;
-        retry = e;
+        retry = e instanceof InFlightDisconnectError ? new ClosedError(e.message) : e;
       }
-      if (Date.now() + backoff > deadline) throw retry;
+      if (nowMs() + backoff > deadline) throw retry;
       await new Promise((resolve) => setTimeout(resolve, backoff));
       backoff = Math.min(backoff * 2, 500);
     }
@@ -3769,7 +3831,7 @@ export class Client {
    * cluster publishes to its subject once per tick (interval or cron), from one node.
    */
   async ensureSchedule(name: string, spec: ScheduleSpec): Promise<AppliedSchedule> {
-    const answer = await this.adminRequest('PUT', `/schedules/${encodeURIComponent(name)}`, serializeSchedule(spec));
+    const answer = await this.adminRequest('PUT', `/schedules/${pathSegment(name)}`, serializeSchedule(spec));
     if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
     const data = answer.json() as Record<string, unknown>;
     return {
@@ -3788,7 +3850,7 @@ export class Client {
 
   /** Delete a schedule (`true` if deleted, `false` if absent). */
   async deleteSchedule(name: string): Promise<boolean> {
-    const answer = await this.adminRequest('DELETE', `/schedules/${encodeURIComponent(name)}`);
+    const answer = await this.adminRequest('DELETE', `/schedules/${pathSegment(name)}`);
     if (answer.ok) return true;
     if (answer.status === 404) return false;
     throw new ResourceError(answer.status, extractAnswerError(answer));
@@ -3810,7 +3872,7 @@ export class Client {
   }
 
   private async scheduleAction(name: string, action: string): Promise<ScheduleInfo> {
-    const answer = await this.adminRequest('POST', `/schedules/${encodeURIComponent(name)}/${action}`);
+    const answer = await this.adminRequest('POST', `/schedules/${pathSegment(name)}/${action}`);
     if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
     return parseScheduleInfo(answer.json() as Record<string, unknown>);
   }
@@ -3906,9 +3968,9 @@ export class Client {
     const { host, port } = parseAddr(addr);
     const auth = this.auth();
     const timeout = this.opts.connectTimeoutMs ?? 3000;
-    const deadline = Date.now() + timeout;
+    const deadline = nowMs() + timeout;
     const ca = await rootFor(host, port, this.opts.pin!, timeout);
-    const remaining = deadline - Date.now();
+    const remaining = deadline - nowMs();
     if (remaining <= 0) throw new Error('timed out');
     return new Promise((resolve, reject) => {
       // TLS 1.3 only; the node's certificate must chain to the pinned root.
@@ -4115,7 +4177,7 @@ export class Client {
     if (this.socket !== socket || this.closed) return;
     this.socket = null;
     this.failFlushes(new ClosedError('disconnected'));
-    this.failSearches(new ClosedError('disconnected'));
+    this.failSearches(new InFlightDisconnectError('disconnected'));
     this.opts.onStatus?.('reconnecting', this.lastError ?? undefined);
     void this.reconnect();
   }
@@ -4202,14 +4264,14 @@ export class CollectionHandle implements sw.Collection {
   async waitReady(opts?: sw.WaitReadyOptions): Promise<sw.CollectionInfo> {
     const timeoutMs = opts?.timeoutMs ?? 30_000;
     const pollMs = Math.max(1, opts?.pollIntervalMs ?? 100);
-    const deadline = Date.now() + timeoutMs;
+    const deadline = nowMs() + timeoutMs;
     for (;;) {
       const info = await this.info();
       if (!info) {
         throw new sw.SearchError(sw.SEARCH_NOT_FOUND, `collection '${this.catalog}.${this.name}' does not exist`);
       }
       if (!info.reindexing) return info;
-      const rem = deadline - Date.now();
+      const rem = deadline - nowMs();
       if (rem <= 0) {
         throw new TimeoutError('timed out waiting for collection to be ready');
       }

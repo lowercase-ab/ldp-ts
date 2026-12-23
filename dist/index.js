@@ -2754,6 +2754,17 @@ function rootFor(hostname, port, pin, timeoutMs) {
 }
 
 // clients/ts/src/index.ts
+var nowMs = () => typeof performance !== "undefined" ? performance.now() : Date.now();
+function pathSegment(s) {
+  if (s === "." || s === ".." || s.includes("\x00")) {
+    throw new LdpError(`'${s}' cannot be used as a name or id in a path segment`, "invalid");
+  }
+  return encodeURIComponent(s);
+}
+
+class InFlightDisconnectError extends ClosedError {
+}
+
 class Consumer {
   client;
   queue;
@@ -3845,7 +3856,7 @@ class PeerConn {
       if (this.closed)
         return;
       this.closed = true;
-      const err = new ClosedError("peer disconnected");
+      const err = new InFlightDisconnectError("peer disconnected");
       for (const w of this.searches.values())
         w.reject(err);
       this.searches.clear();
@@ -4164,7 +4175,7 @@ class Client {
       headers,
       payload: bytes,
       sync: opts?.sync
-    });
+    }, Boolean(opts?.msgId));
     if (reply.kind !== "stored")
       throw new QueueError("unexpected reply", 0);
     return { queues: reply.queues, reached: reply.reached };
@@ -4339,7 +4350,7 @@ class Client {
   async sendSearchOp(catalog, opBytes, isRead, repeatable, retryMs = 8000) {
     if (this.closed)
       throw new ClosedError("the client is closed");
-    const deadline = Date.now() + retryMs;
+    const deadline = nowMs() + retryMs;
     let wait = 50;
     for (;; ) {
       if (this.closed)
@@ -4353,6 +4364,8 @@ class Client {
           try {
             replyBytes = await peer.searchOp(opBytes);
           } catch (e) {
+            if (e instanceof InFlightDisconnectError && !repeatable)
+              throw new UnknownError("disconnected");
             if (!(e instanceof ClosedError) || this.closed)
               throw e;
             replyBytes = await this.sendPrimarySearchOp(opBytes);
@@ -4370,13 +4383,15 @@ class Client {
           return reply;
         }
       } catch (e) {
+        if (e instanceof InFlightDisconnectError && !repeatable)
+          throw new UnknownError("disconnected");
         if (e instanceof ClosedError && !this.closed && repeatable) {
-          retryErr = e;
+          retryErr = e instanceof InFlightDisconnectError ? new ClosedError(e.message) : e;
         } else {
-          throw e;
+          throw e instanceof InFlightDisconnectError ? new ClosedError(e.message) : e;
         }
       }
-      if (this.closed || Date.now() + wait > deadline) {
+      if (this.closed || nowMs() + wait > deadline) {
         throw retryErr ?? new ClosedError("disconnected");
       }
       await new Promise((r) => setTimeout(r, wait));
@@ -4461,7 +4476,7 @@ class Client {
     return JSON.parse(text2.decode(reply.raw));
   }
   async _upsertDoc(catalog, collection, doc) {
-    const reply = await this.sendSearchOp(catalog, encodeUpsertDoc(catalog, collection, doc), false, true);
+    const reply = await this.sendSearchOp(catalog, encodeUpsertDoc(catalog, collection, doc), false, false);
     if (reply.kind !== "doc")
       throw new SearchError(500, `unexpected search reply: ${reply.kind}`);
     return JSON.parse(text2.decode(reply.raw));
@@ -4501,7 +4516,7 @@ class Client {
         bytes += next;
         end++;
       }
-      const reply = await this.sendSearchOp(catalog, encodeImportDocs(catalog, collection, serialized.slice(start, end)), false, true);
+      const reply = await this.sendSearchOp(catalog, encodeImportDocs(catalog, collection, serialized.slice(start, end)), false, false);
       if (reply.kind !== "import_result")
         throw new SearchError(500, `unexpected search reply: ${reply.kind}`);
       for (const item of reply.results)
@@ -4512,9 +4527,10 @@ class Client {
   }
   async adminRequest(method, path, body, timeoutMs) {
     const upper = method.toUpperCase();
+    const repeatable = upper === "GET" || upper === "HEAD" || upper === "PUT" || upper === "DELETE" || upper === "POST" && (path.endsWith("/describe") || path.endsWith("/wait"));
     const bytes = body === undefined ? EMPTY_BYTES : utf82.encode(typeof body === "string" ? body : JSON.stringify(body));
     const retryMs = timeoutMs !== undefined ? Math.max(1e4, timeoutMs) : 1e4;
-    const deadline = Date.now() + retryMs;
+    const deadline = nowMs() + retryMs;
     let wait = 50;
     for (;; ) {
       if (this.closed)
@@ -4535,11 +4551,13 @@ class Client {
           return answer;
         failure = new ResourceError(answer.status, extractAnswerError(answer));
       } catch (e) {
+        if (e instanceof InFlightDisconnectError && !repeatable)
+          throw new UnknownError("disconnected");
         if (this.closed || !(e instanceof ClosedError))
           throw e;
-        failure = e;
+        failure = e instanceof InFlightDisconnectError ? new ClosedError(e.message) : e;
       }
-      if (Date.now() + wait > deadline)
+      if (nowMs() + wait > deadline)
         throw failure;
       await new Promise((r) => setTimeout(r, wait));
       wait = Math.min(wait * 2, 500);
@@ -4549,13 +4567,13 @@ class Client {
     return new NamespaceAdmin(this);
   }
   async outboxStatus(database) {
-    const answer = await this.adminRequest("GET", `/databases/${encodeURIComponent(database)}/outbox`);
+    const answer = await this.adminRequest("GET", `/databases/${pathSegment(database)}/outbox`);
     if (!answer.ok)
       throw new ResourceError(answer.status, extractAnswerError(answer));
     return parseOutboxStatus(answer.json() ?? {});
   }
   async syncStatus(database) {
-    const answer = await this.adminRequest("GET", `/databases/${encodeURIComponent(database)}/syncs`);
+    const answer = await this.adminRequest("GET", `/databases/${pathSegment(database)}/syncs`);
     if (!answer.ok)
       throw new ResourceError(answer.status, extractAnswerError(answer));
     return parseSyncsStatus(answer.json() ?? {});
@@ -4565,14 +4583,14 @@ class Client {
   }
   async waitOutbox(database, opts) {
     const timeoutMs = opts?.timeoutMs !== undefined ? opts.timeoutMs + 5000 : undefined;
-    const answer = await this.adminRequest("POST", `/databases/${encodeURIComponent(database)}/outbox/wait`, serializeWaitOutbox(opts), timeoutMs);
+    const answer = await this.adminRequest("POST", `/databases/${pathSegment(database)}/outbox/wait`, serializeWaitOutbox(opts), timeoutMs);
     if (!answer.ok)
       throw new ResourceError(answer.status, extractAnswerError(answer));
     return parseWaitOutboxResult(answer.json() ?? {});
   }
   async waitSync(database, sync, opts) {
     const timeoutMs = opts?.timeoutMs !== undefined ? opts.timeoutMs + 5000 : undefined;
-    const answer = await this.adminRequest("POST", `/databases/${encodeURIComponent(database)}/syncs/${encodeURIComponent(sync)}/wait`, serializeWaitSync(opts), timeoutMs);
+    const answer = await this.adminRequest("POST", `/databases/${pathSegment(database)}/syncs/${pathSegment(sync)}/wait`, serializeWaitSync(opts), timeoutMs);
     if (!answer.ok)
       throw new ResourceError(answer.status, extractAnswerError(answer));
     return parseWaitOutboxResult(answer.json() ?? {});
@@ -4596,7 +4614,7 @@ class Client {
       payload.whenFull = opts.whenFull;
     if (opts?.publishTo !== undefined)
       payload.publishTo = opts.publishTo;
-    const answer = await this.adminRequest("PUT", `/kvs/${encodeURIComponent(name)}`, payload);
+    const answer = await this.adminRequest("PUT", `/kvs/${pathSegment(name)}`, payload);
     if (!answer.ok)
       throw new ResourceError(answer.status, extractAnswerError(answer));
     const data = answer.json();
@@ -4610,7 +4628,7 @@ class Client {
     return (data.kvs ?? []).map(parseKvInfo);
   }
   async _deleteKv(name) {
-    const answer = await this.adminRequest("DELETE", `/kvs/${encodeURIComponent(name)}`);
+    const answer = await this.adminRequest("DELETE", `/kvs/${pathSegment(name)}`);
     if (answer.ok)
       return true;
     if (answer.status === 404)
@@ -4646,7 +4664,7 @@ class Client {
     }
     if (opts.maxInFlight !== undefined)
       payload.maxInFlight = Math.max(0, Math.trunc(opts.maxInFlight));
-    const answer = await this.adminRequest("PUT", `/queues/${encodeURIComponent(name)}`, payload);
+    const answer = await this.adminRequest("PUT", `/queues/${pathSegment(name)}`, payload);
     if (!answer.ok)
       throw new ResourceError(answer.status, extractAnswerError(answer));
     const data = answer.json();
@@ -4654,7 +4672,7 @@ class Client {
   }
   async getQueue(name) {
     assertQueueSeg("queue", name);
-    const answer = await this.adminRequest("GET", `/queues/${encodeURIComponent(name)}`);
+    const answer = await this.adminRequest("GET", `/queues/${pathSegment(name)}`);
     if (answer.status === 404)
       return null;
     if (!answer.ok)
@@ -4670,7 +4688,7 @@ class Client {
     return (data.queues ?? []).map(parseQueueInfo);
   }
   async _deleteQueue(name) {
-    const answer = await this.adminRequest("DELETE", `/queues/${encodeURIComponent(name)}`);
+    const answer = await this.adminRequest("DELETE", `/queues/${pathSegment(name)}`);
     if (answer.ok)
       return true;
     if (answer.status === 404)
@@ -4754,7 +4772,7 @@ class Client {
   }
   async _setQueueControls(queue, controls) {
     assertQueueSeg("queue", queue);
-    const answer = await this.adminRequest("PATCH", `/queues/${encodeURIComponent(queue)}/controls`, serializeQueueControls(controls));
+    const answer = await this.adminRequest("PATCH", `/queues/${pathSegment(queue)}/controls`, serializeQueueControls(controls));
     if (!answer.ok)
       throw new ResourceError(answer.status, extractAnswerError(answer));
     const data = answer.json();
@@ -4762,7 +4780,7 @@ class Client {
   }
   async _queuePauseAction(queue, action) {
     assertQueueSeg("queue", queue);
-    const answer = await this.adminRequest("POST", `/queues/${encodeURIComponent(queue)}/${action}`);
+    const answer = await this.adminRequest("POST", `/queues/${pathSegment(queue)}/${action}`);
     if (!answer.ok)
       throw new ResourceError(answer.status, extractAnswerError(answer));
     const data = answer.json();
@@ -4771,7 +4789,7 @@ class Client {
   async _setConsumerControls(queue, consumer, controls) {
     assertQueueSeg("queue", queue);
     assertQueueSeg("consumer", consumer);
-    const answer = await this.adminRequest("PATCH", `/queues/${encodeURIComponent(queue)}/consumers/${encodeURIComponent(consumer)}/controls`, serializeQueueControls(controls));
+    const answer = await this.adminRequest("PATCH", `/queues/${pathSegment(queue)}/consumers/${pathSegment(consumer)}/controls`, serializeQueueControls(controls));
     if (!answer.ok) {
       const msg = extractAnswerError(answer);
       if (answer.status === 404 && msg.includes("has no consumer"))
@@ -4783,7 +4801,7 @@ class Client {
   async _consumerPauseAction(queue, consumer, action) {
     assertQueueSeg("queue", queue);
     assertQueueSeg("consumer", consumer);
-    const answer = await this.adminRequest("POST", `/queues/${encodeURIComponent(queue)}/consumers/${encodeURIComponent(consumer)}/${action}`);
+    const answer = await this.adminRequest("POST", `/queues/${pathSegment(queue)}/consumers/${pathSegment(consumer)}/${action}`);
     if (!answer.ok) {
       const msg = extractAnswerError(answer);
       if (answer.status === 404 && msg.includes("has no consumer"))
@@ -4795,7 +4813,7 @@ class Client {
   async _deleteConsumer(queue, consumer) {
     assertQueueSeg("queue", queue);
     assertQueueSeg("consumer", consumer);
-    const answer = await this.adminRequest("DELETE", `/queues/${encodeURIComponent(queue)}/consumers/${encodeURIComponent(consumer)}`);
+    const answer = await this.adminRequest("DELETE", `/queues/${pathSegment(queue)}/consumers/${pathSegment(consumer)}`);
     if (answer.status === 404)
       return false;
     if (!answer.ok)
@@ -4811,7 +4829,7 @@ class Client {
       payload.readReplicas = opts.readReplicas;
     if (opts?.backup !== undefined)
       payload.backup = opts.backup;
-    const answer = await this.adminRequest("PUT", `/databases/${encodeURIComponent(name)}`, payload);
+    const answer = await this.adminRequest("PUT", `/databases/${pathSegment(name)}`, payload);
     if (!answer.ok)
       throw new ResourceError(answer.status, extractAnswerError(answer));
     const data = answer.json();
@@ -4828,7 +4846,7 @@ class Client {
     return (data.databases ?? []).map(parseDatabaseInfo);
   }
   async _deleteDatabase(name) {
-    const answer = await this.adminRequest("DELETE", `/databases/${encodeURIComponent(name)}`);
+    const answer = await this.adminRequest("DELETE", `/databases/${pathSegment(name)}`);
     if (answer.ok)
       return true;
     if (answer.status === 404)
@@ -4841,7 +4859,7 @@ class Client {
       payload.tolerance = opts.tolerance;
     if (opts?.readReplicas !== undefined)
       payload.readReplicas = opts.readReplicas;
-    const answer = await this.adminRequest("PUT", `/catalogs/${encodeURIComponent(name)}`, payload);
+    const answer = await this.adminRequest("PUT", `/catalogs/${pathSegment(name)}`, payload);
     if (!answer.ok)
       throw new ResourceError(answer.status, extractAnswerError(answer));
     const data = answer.json();
@@ -4858,7 +4876,7 @@ class Client {
     return (data.catalogs ?? []).map(parseCatalogInfo);
   }
   async _deleteCatalog(name) {
-    const answer = await this.adminRequest("DELETE", `/catalogs/${encodeURIComponent(name)}`);
+    const answer = await this.adminRequest("DELETE", `/catalogs/${pathSegment(name)}`);
     if (answer.ok)
       return true;
     if (answer.status === 404)
@@ -4867,14 +4885,16 @@ class Client {
   }
   async sql(database, query, values, opts) {
     const [sql, params] = resolveSql(query, values);
-    const deadline = Date.now() + 8000;
+    const deadline = nowMs() + 8000;
     let wait = 50;
     for (;; ) {
       try {
         return await this.sqlOnce(database, sql, params, opts);
       } catch (e) {
+        if (e instanceof InFlightDisconnectError)
+          throw new UnknownError("disconnected");
         const refused = e instanceof SqlError && e.code === "57P03" && e.status === 503;
-        if (!refused || opts?.session !== undefined || this.closed || Date.now() + wait > deadline)
+        if (!refused || opts?.session !== undefined || this.closed || nowMs() + wait > deadline)
           throw e;
       }
       await new Promise((r) => setTimeout(r, wait));
@@ -4892,6 +4912,8 @@ class Client {
       try {
         return await peer.sql(database, sql, params, opts?.session, stale, minLsn);
       } catch (e) {
+        if (e instanceof InFlightDisconnectError)
+          throw new UnknownError("disconnected");
         if (!(e instanceof ClosedError) || opts?.session !== undefined || this.closed)
           throw e;
       }
@@ -4927,7 +4949,7 @@ class Client {
       }
     };
     async function* iterate() {
-      const deadline = Date.now() + 8000;
+      const deadline = nowMs() + 8000;
       let wait = 50;
       let yieldedAny = false;
       try {
@@ -4979,8 +5001,10 @@ class Client {
             active = null;
             if (cancelled)
               return;
+            if (e instanceof InFlightDisconnectError)
+              throw new UnknownError("disconnected");
             const refused = e instanceof SqlError && e.code === "57P03" && e.status === 503;
-            if (yieldedAny || !refused || opts?.session !== undefined || client.closed || Date.now() + wait > deadline) {
+            if (yieldedAny || !refused || opts?.session !== undefined || client.closed || nowMs() + wait > deadline) {
               throw e;
             }
           }
@@ -5008,7 +5032,8 @@ class Client {
     return this.sqlStream(database, sql, params, { stale: true, minLsn: opts?.minLsn });
   }
   async kvRequest(name, op, stale) {
-    const deadline = Date.now() + 8000;
+    const repeatable = op.op === "get" || op.op === "scan";
+    const deadline = nowMs() + 8000;
     let wait = 50;
     for (;; ) {
       if (this.closed)
@@ -5030,15 +5055,18 @@ class Client {
           });
         }
       } catch (e) {
-        if (!(e instanceof ClosedError) || this.closed || Date.now() + wait > deadline)
-          throw e;
+        if (e instanceof InFlightDisconnectError && !repeatable)
+          throw new UnknownError("disconnected");
+        if (!(e instanceof ClosedError) || this.closed || nowMs() + wait > deadline) {
+          throw e instanceof InFlightDisconnectError ? new ClosedError(e.message) : e;
+        }
         await new Promise((r) => setTimeout(r, wait));
         wait = Math.min(wait * 2, 500);
         continue;
       }
       if (reply.kind !== "error")
         return reply;
-      if ((reply.code === KV_UNAVAILABLE || reply.code === KV_MOVED) && Date.now() + wait <= deadline) {
+      if ((reply.code === KV_UNAVAILABLE || reply.code === KV_MOVED) && nowMs() + wait <= deadline) {
         await new Promise((r) => setTimeout(r, wait));
         wait = Math.min(wait * 2, 500);
         continue;
@@ -5047,7 +5075,7 @@ class Client {
     }
   }
   async queueRequest(queue, op, repeatable = true) {
-    const deadline = Date.now() + 8000;
+    const deadline = nowMs() + 8000;
     let wait = 50;
     for (;; ) {
       if (this.closed)
@@ -5069,15 +5097,18 @@ class Client {
           });
         }
       } catch (e) {
-        if (!(e instanceof ClosedError) || !repeatable || this.closed || Date.now() + wait > deadline)
-          throw e;
+        if (e instanceof InFlightDisconnectError && !repeatable)
+          throw new UnknownError("disconnected");
+        if (!(e instanceof ClosedError) || !repeatable || this.closed || nowMs() + wait > deadline) {
+          throw e instanceof InFlightDisconnectError ? new ClosedError(e.message) : e;
+        }
         await new Promise((r) => setTimeout(r, wait));
         wait = Math.min(wait * 2, 500);
         continue;
       }
       if (reply.kind !== "error")
         return reply;
-      if ((reply.code === KV_UNAVAILABLE || reply.code === KV_MOVED) && Date.now() + wait <= deadline) {
+      if ((reply.code === KV_UNAVAILABLE || reply.code === KV_MOVED) && nowMs() + wait <= deadline) {
         await new Promise((r) => setTimeout(r, wait));
         wait = Math.min(wait * 2, 500);
         continue;
@@ -5109,7 +5140,8 @@ class Client {
     const effectiveLease = reply.leaseMs;
     let lost = false;
     let closed = false;
-    let renewed = Date.now();
+    let renewing = false;
+    let expiresAt = nowMs() + effectiveLease;
     const listeners = new Set;
     const markLost = () => {
       if (lost)
@@ -5122,25 +5154,39 @@ class Client {
         fn();
       listeners.clear();
     };
+    const isLost = () => {
+      if (!lost && nowMs() >= expiresAt)
+        markLost();
+      return lost;
+    };
     const timer = setInterval(async () => {
-      if (closed || lost)
+      if (closed || lost || renewing)
         return;
+      if (nowMs() >= expiresAt) {
+        markLost();
+        return;
+      }
+      renewing = true;
+      const attemptAt = nowMs();
       try {
         await this.lockRequest({ op: "renewSession", id }, true);
-        renewed = Date.now();
+        if (!lost && !closed)
+          expiresAt = attemptAt + effectiveLease;
       } catch (e) {
-        if (e instanceof LockError && e.code === LOCK_NOT_FOUND || Date.now() - renewed >= effectiveLease)
+        if (e instanceof LockError && e.code === LOCK_NOT_FOUND || nowMs() >= expiresAt)
           markLost();
+      } finally {
+        renewing = false;
       }
     }, Math.max(1, Math.floor(effectiveLease / 3)));
     timer.unref?.();
     return {
       id,
       get lost() {
-        return lost;
+        return isLost();
       },
       lock: async (name, lockOpts = {}) => {
-        if (lost || closed)
+        if (isLost() || closed)
           throw new LockError("the lock session is not active", LOCK_NOT_FOUND);
         const full = lockOpts.mode === "read" ? { mode: "read", leaseMs: effectiveLease, waitMs: lockOpts.waitMs, owner: lockOpts.owner ?? owner } : {
           mode: "write",
@@ -5165,7 +5211,7 @@ class Client {
           name,
           token: r.token,
           get lost() {
-            return lost;
+            return isLost();
           },
           release: async () => {
             if (released)
@@ -5173,7 +5219,7 @@ class Client {
             released = true;
             if (lockOpts.onLost)
               listeners.delete(cb);
-            if (lost)
+            if (isLost())
               return;
             try {
               await this.lockRequest({ op: "release", name, token: r.token }, true);
@@ -5201,7 +5247,8 @@ class Client {
   held(name, token, leaseMs, onLost) {
     let lost = false;
     let released = false;
-    let renewed = Date.now();
+    let renewing = false;
+    let expiresAt = nowMs() + leaseMs;
     const markLost = () => {
       if (lost || released)
         return;
@@ -5210,14 +5257,23 @@ class Client {
       onLost?.();
     };
     const timer = setInterval(async () => {
-      if (released || lost)
+      if (released || lost || renewing)
         return;
+      if (nowMs() >= expiresAt) {
+        markLost();
+        return;
+      }
+      renewing = true;
+      const attemptAt = nowMs();
       try {
         await this.lockRequest({ op: "renew", name, token }, true);
-        renewed = Date.now();
+        if (!lost && !released)
+          expiresAt = attemptAt + leaseMs;
       } catch (e) {
-        if (e instanceof LockError && e.code === LOCK_NOT_FOUND || Date.now() - renewed >= leaseMs)
+        if (e instanceof LockError && e.code === LOCK_NOT_FOUND || nowMs() >= expiresAt)
           markLost();
+      } finally {
+        renewing = false;
       }
     }, Math.max(1, Math.floor(leaseMs / 3)));
     timer.unref?.();
@@ -5225,6 +5281,8 @@ class Client {
       name,
       token,
       get lost() {
+        if (!lost && !released && nowMs() >= expiresAt)
+          markLost();
         return lost;
       },
       release: async () => {
@@ -5242,7 +5300,8 @@ class Client {
     };
   }
   async lockRequest(op, repeatable) {
-    const deadline = Date.now() + 20000;
+    const canRepeat = repeatable || op.op !== "acquire" && op.op !== "openSession";
+    const deadline = nowMs() + 20000;
     let backoff = 50;
     for (;; ) {
       let retry;
@@ -5255,13 +5314,13 @@ class Client {
         }
         retry = new LockError(reply.message, reply.code);
       } catch (e) {
+        if (e instanceof InFlightDisconnectError && !canRepeat)
+          throw new UnknownError("disconnected");
         if (!(e instanceof ClosedError) || this.closed)
           throw e;
-        if (!repeatable)
-          throw new ClosedError("disconnected before the lock was answered");
-        retry = e;
+        retry = e instanceof InFlightDisconnectError ? new ClosedError(e.message) : e;
       }
-      if (Date.now() + backoff > deadline)
+      if (nowMs() + backoff > deadline)
         throw retry;
       await new Promise((resolve) => setTimeout(resolve, backoff));
       backoff = Math.min(backoff * 2, 500);
@@ -5313,7 +5372,8 @@ class Client {
     return reply.found;
   }
   async timerRequest(op) {
-    const deadline = Date.now() + 1e4;
+    const repeatable = op.op === "cancel" || op.op === "delay" && op.msgId.length > 0;
+    const deadline = nowMs() + 1e4;
     let backoff = 50;
     for (;; ) {
       if (this.closed)
@@ -5334,18 +5394,20 @@ class Client {
           throw new TimerError(reply.message, reply.code);
         retry = new TimerError(reply.message, reply.code);
       } catch (e) {
+        if (e instanceof InFlightDisconnectError && !repeatable)
+          throw new UnknownError("disconnected");
         if (!(e instanceof ClosedError) || this.closed)
           throw e;
-        retry = e;
+        retry = e instanceof InFlightDisconnectError ? new ClosedError(e.message) : e;
       }
-      if (Date.now() + backoff > deadline)
+      if (nowMs() + backoff > deadline)
         throw retry;
       await new Promise((resolve) => setTimeout(resolve, backoff));
       backoff = Math.min(backoff * 2, 500);
     }
   }
   async ensureSchedule(name, spec) {
-    const answer = await this.adminRequest("PUT", `/schedules/${encodeURIComponent(name)}`, serializeSchedule(spec));
+    const answer = await this.adminRequest("PUT", `/schedules/${pathSegment(name)}`, serializeSchedule(spec));
     if (!answer.ok)
       throw new ResourceError(answer.status, extractAnswerError(answer));
     const data = answer.json();
@@ -5362,7 +5424,7 @@ class Client {
     return (data.schedules ?? []).map(parseScheduleInfo);
   }
   async deleteSchedule(name) {
-    const answer = await this.adminRequest("DELETE", `/schedules/${encodeURIComponent(name)}`);
+    const answer = await this.adminRequest("DELETE", `/schedules/${pathSegment(name)}`);
     if (answer.ok)
       return true;
     if (answer.status === 404)
@@ -5379,7 +5441,7 @@ class Client {
     return this.scheduleAction(name, "run");
   }
   async scheduleAction(name, action) {
-    const answer = await this.adminRequest("POST", `/schedules/${encodeURIComponent(name)}/${action}`);
+    const answer = await this.adminRequest("POST", `/schedules/${pathSegment(name)}/${action}`);
     if (!answer.ok)
       throw new ResourceError(answer.status, extractAnswerError(answer));
     return parseScheduleInfo(answer.json());
@@ -5481,9 +5543,9 @@ class Client {
     const { host, port } = parseAddr(addr);
     const auth = this.auth();
     const timeout = this.opts.connectTimeoutMs ?? 3000;
-    const deadline = Date.now() + timeout;
+    const deadline = nowMs() + timeout;
     const ca = await rootFor(host, port, this.opts.pin, timeout);
-    const remaining = deadline - Date.now();
+    const remaining = deadline - nowMs();
     if (remaining <= 0)
       throw new Error("timed out");
     return new Promise((resolve, reject) => {
@@ -5692,7 +5754,7 @@ class Client {
       return;
     this.socket = null;
     this.failFlushes(new ClosedError("disconnected"));
-    this.failSearches(new ClosedError("disconnected"));
+    this.failSearches(new InFlightDisconnectError("disconnected"));
     this.opts.onStatus?.("reconnecting", this.lastError ?? undefined);
     this.reconnect();
   }
@@ -5771,7 +5833,7 @@ class CollectionHandle {
   async waitReady(opts) {
     const timeoutMs = opts?.timeoutMs ?? 30000;
     const pollMs = Math.max(1, opts?.pollIntervalMs ?? 100);
-    const deadline = Date.now() + timeoutMs;
+    const deadline = nowMs() + timeoutMs;
     for (;; ) {
       const info = await this.info();
       if (!info) {
@@ -5779,7 +5841,7 @@ class CollectionHandle {
       }
       if (!info.reindexing)
         return info;
-      const rem = deadline - Date.now();
+      const rem = deadline - nowMs();
       if (rem <= 0) {
         throw new TimeoutError("timed out waiting for collection to be ready");
       }
