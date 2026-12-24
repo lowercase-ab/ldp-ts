@@ -717,7 +717,7 @@ export function encodeSearch(id: number, body: Uint8Array): Uint8Array {
   return new Writer(9 + body.length).u8(T_SEARCH_REQ).u32(id).raw(body).frame();
 }
 
-/** A namespace resource management request (`/kvs`, `/queues`, `/databases`). */
+/** A namespace resource management request (`/kv-stores`, `/queues`, `/databases`). */
 export function encodeAdmin(id: number, method: string, path: string, body: Uint8Array): Uint8Array {
   return new Writer(17 + method.length * 3 + path.length * 3 + body.length)
     .u8(T_ADMIN_REQ)

@@ -3127,7 +3127,7 @@ export class Client {
 
   /**
    * Raw namespace resource management call (`ADMIN_REQ` / `ADMIN_RESP`) against
-   * `/kvs`, `/queues`, or `/databases` under this connection's namespace.
+   * `/kv-stores`, `/queues`, or `/databases` under this connection's namespace.
    */
   async adminRequest(method: string, path: string, body?: unknown, timeoutMs?: number): Promise<AdminAnswer> {
     const upper = method.toUpperCase();
@@ -3242,19 +3242,19 @@ export class Client {
     if (opts?.maxBytes !== undefined) payload.maxBytes = opts.maxBytes;
     if (opts?.whenFull !== undefined) payload.whenFull = opts.whenFull;
     if (opts?.publishTo !== undefined) payload.publishTo = opts.publishTo;
-    const answer = await this.adminRequest('PUT', `/kvs/${pathSegment(name)}`, payload);
+    const answer = await this.adminRequest('PUT', `/kv-stores/${pathSegment(name)}`, payload);
     if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
     const data = answer.json() as Record<string, unknown>;
-    const kvStore = parseKvInfo((data.kv ?? {}) as Record<string, unknown>);
+    const kvStore = parseKvInfo((data.kvStore ?? {}) as Record<string, unknown>);
     return { applied: parseApplied(data.applied), kvStore, kv: kvStore };
   }
 
   /** List KV stores in this namespace. */
   async listKvStores(): Promise<KvStoreInfo[]> {
-    const answer = await this.adminRequest('GET', '/kvs');
+    const answer = await this.adminRequest('GET', '/kv-stores');
     if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
-    const data = answer.json() as { kvs?: Record<string, unknown>[] };
-    return (data.kvs ?? []).map(parseKvInfo);
+    const data = answer.json() as { kvStores?: Record<string, unknown>[] };
+    return (data.kvStores ?? []).map(parseKvInfo);
   }
 
   /** @deprecated The older name of `listKvStores`. */
@@ -3264,7 +3264,7 @@ export class Client {
 
   /** Delete a KV store from this namespace (`true` if deleted, `false` if absent). */
   async _deleteKv(name: string): Promise<boolean> {
-    const answer = await this.adminRequest('DELETE', `/kvs/${pathSegment(name)}`);
+    const answer = await this.adminRequest('DELETE', `/kv-stores/${pathSegment(name)}`);
     if (answer.ok) return true;
     if (answer.status === 404) return false;
     throw new ResourceError(answer.status, extractAnswerError(answer));

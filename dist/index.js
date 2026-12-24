@@ -4762,25 +4762,25 @@ class Client {
       payload.whenFull = opts.whenFull;
     if (opts?.publishTo !== undefined)
       payload.publishTo = opts.publishTo;
-    const answer = await this.adminRequest("PUT", `/kvs/${pathSegment(name)}`, payload);
+    const answer = await this.adminRequest("PUT", `/kv-stores/${pathSegment(name)}`, payload);
     if (!answer.ok)
       throw new ResourceError(answer.status, extractAnswerError(answer));
     const data = answer.json();
-    const kvStore = parseKvInfo(data.kv ?? {});
+    const kvStore = parseKvInfo(data.kvStore ?? {});
     return { applied: parseApplied(data.applied), kvStore, kv: kvStore };
   }
   async listKvStores() {
-    const answer = await this.adminRequest("GET", "/kvs");
+    const answer = await this.adminRequest("GET", "/kv-stores");
     if (!answer.ok)
       throw new ResourceError(answer.status, extractAnswerError(answer));
     const data = answer.json();
-    return (data.kvs ?? []).map(parseKvInfo);
+    return (data.kvStores ?? []).map(parseKvInfo);
   }
   listKvs() {
     return this.listKvStores();
   }
   async _deleteKv(name) {
-    const answer = await this.adminRequest("DELETE", `/kvs/${pathSegment(name)}`);
+    const answer = await this.adminRequest("DELETE", `/kv-stores/${pathSegment(name)}`);
     if (answer.ok)
       return true;
     if (answer.status === 404)
