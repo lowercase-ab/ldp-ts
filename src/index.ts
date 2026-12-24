@@ -102,6 +102,7 @@ import {
   type QueueReply,
   type RequeueError,
   ROUTE_DB,
+  KV_INVALID,
   ROUTE_KV,
   ROUTE_LOCKS,
   ROUTE_QUEUE,
@@ -243,6 +244,7 @@ export { fingerprint, splitPin } from './tls.ts';
 export type {
   AppliedCollection,
   Catalog,
+  CatalogSnapshot,
   CollationSpec,
   CollationStrength,
   Collection,
@@ -344,7 +346,7 @@ export interface Subscription {
   unsubscribe(): void;
 }
 
-/** Options for `client.sql(...)`. */
+/** Options for `client.db(name).sql(...)`. */
 export interface SqlOptions {
   /** Continue the transaction this session id names (from an earlier answer). */
   session?: string;
@@ -373,7 +375,7 @@ export interface KvValue extends KvEntry {
 export interface KvPutOptions {
   /** Only write if the key is currently at this version (`0n`: must not exist). */
   expect?: bigint;
-  /** Time to live in seconds (`0`: forever; omitted: key-value default). */
+  /** Time to live in seconds (`0`: forever; omitted: KV store default). */
   ttlSecs?: number;
   headers?: Record<string, string> | Headers;
   /** Force an immediate WAL `fdatasync` on the leader and every in-sync replica before confirming. */
@@ -387,14 +389,20 @@ export interface KvDeleteOptions {
   sync?: boolean;
 }
 
-export interface KvBatchWrite {
-  kv: string;
+/** One write of `KvStore.batch`: a value for a key, or its delete. */
+export interface KvWrite {
   key: Uint8Array | string;
   /** Omit or pass `null` to delete the key. */
   value?: Uint8Array | string | null;
   headers?: Record<string, string> | Headers;
   expect?: bigint;
   ttlSecs?: number;
+}
+
+/** @deprecated A write of the older `client.kvBatch`; `KvStore.batch` takes {@link KvWrite}. */
+export interface KvBatchWrite extends KvWrite {
+  /** The KV store, the same in every write of a batch. */
+  kv: string;
 }
 
 export interface KvScanOptions {
@@ -630,22 +638,22 @@ export class Consumer {
 
   /** Pause deliveries for this consumer on its queue. */
   pause(): Promise<ConsumerInfo | null> {
-    return this.client.queue(this.queue).pauseConsumer(this.name);
+    return this.client._consumerPauseAction(this.queue, this.name, 'pause');
   }
 
   /** Resume deliveries for this consumer on its queue. */
   resume(): Promise<ConsumerInfo | null> {
-    return this.client.queue(this.queue).resumeConsumer(this.name);
+    return this.client._consumerPauseAction(this.queue, this.name, 'resume');
   }
 
   /** Update live controls (`paused`, `rateLimit`, `maxInFlight`) for this consumer. */
   setControls(controls: QueueControls): Promise<ConsumerInfo | null> {
-    return this.client.queue(this.queue).setConsumerControls(this.name, controls);
+    return this.client._setConsumerControls(this.queue, this.name, controls);
   }
 
   /** Delete (forget) this consumer's state from its queue. */
   delete(): Promise<boolean> {
-    return this.client.queue(this.queue).deleteConsumer(this.name);
+    return this.client._deleteConsumer(this.queue, this.name);
   }
 }
 
@@ -656,6 +664,149 @@ function toBigIntSeq(v: bigint | number): bigint {
 function assertQueueSeg(what: string, value: string): void {
   if (!value || value.includes('/') || value.includes('?') || value.includes('#')) {
     throw new TypeError(`invalid ${what} name '${value}'`);
+  }
+}
+
+/** Handle to one SQL database, from `client.db(name)`. */
+export class DatabaseHandle {
+  constructor(
+    private readonly client: Client,
+    readonly name: string,
+  ) {}
+
+  /**
+   * Run SQL on this database, routed directly to its primary (or round-robin
+   * across voters & read replicas when `opts.stale` is true and no `session`
+   * is open). Pass values as `$1`, `$2`, … parameters, or use bind`…`.
+   */
+  sql(query: string | Bound, values?: readonly SqlParam[], opts?: SqlOptions): Promise<SqlAnswer> {
+    return this.client._sql(this.name, query, values, opts);
+  }
+
+  /** Run read-only SQL that may read slightly stale data from any replica. */
+  sqlStale(query: string | Bound, values?: readonly SqlParam[], opts?: { minLsn?: number | bigint }): Promise<SqlAnswer> {
+    return this.sql(query, values, { stale: true, minLsn: opts?.minLsn });
+  }
+
+  /**
+   * Stream row batches (~512 KiB per wire frame; oversized single rows arrive
+   * as 1-row batches). Breaking out of `for await` or calling
+   * `stream.cancel()` sends `T_SQL_CANCEL`.
+   */
+  sqlStream(query: string | Bound, values?: readonly SqlParam[], opts?: SqlOptions): SqlStream {
+    return this.client._sqlStream(this.name, query, values, opts);
+  }
+
+  /** Stream row batches of read-only SQL that may read slightly stale data from any replica. */
+  sqlStreamStale(query: string | Bound, values?: readonly SqlParam[], opts?: { minLsn?: number | bigint }): SqlStream {
+    return this.sqlStream(query, values, { stale: true, minLsn: opts?.minLsn });
+  }
+
+  /** Inspect live outbox backlog, lane delivery metrics, and recent drops for this database. */
+  async outboxStatus(): Promise<OutboxStatus> {
+    const answer = await this.client.adminRequest('GET', `/databases/${pathSegment(this.name)}/outbox`);
+    if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
+    return parseOutboxStatus((answer.json() ?? {}) as Record<string, unknown>);
+  }
+
+  /** Inspect live `CREATE SYNC` status and schema compatibility diagnostics for this database. */
+  async syncsStatus(): Promise<SyncsStatus> {
+    const answer = await this.client.adminRequest('GET', `/databases/${pathSegment(this.name)}/syncs`);
+    if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
+    return parseSyncsStatus((answer.json() ?? {}) as Record<string, unknown>);
+  }
+
+  /** Wait until this database's outbox drains through `opts.lsn` (or current LSN). */
+  async waitOutbox(opts?: WaitOutboxOptions): Promise<WaitOutboxResult> {
+    const timeoutMs = opts?.timeoutMs !== undefined ? opts.timeoutMs + 5_000 : undefined;
+    const answer = await this.client.adminRequest(
+      'POST',
+      `/databases/${pathSegment(this.name)}/outbox/wait`,
+      serializeWaitOutbox(opts),
+      timeoutMs,
+    );
+    if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
+    return parseWaitOutboxResult((answer.json() ?? {}) as Record<string, unknown>);
+  }
+
+  /** Wait until a named `CREATE SYNC` catches up through `opts.lsn` (or current LSN). */
+  async waitSync(sync: string, opts?: WaitSyncOptions): Promise<WaitOutboxResult> {
+    const timeoutMs = opts?.timeoutMs !== undefined ? opts.timeoutMs + 5_000 : undefined;
+    const answer = await this.client.adminRequest(
+      'POST',
+      `/databases/${pathSegment(this.name)}/syncs/${pathSegment(sync)}/wait`,
+      serializeWaitSync(opts),
+      timeoutMs,
+    );
+    if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
+    return parseWaitOutboxResult((answer.json() ?? {}) as Record<string, unknown>);
+  }
+}
+
+/**
+ * Handle to one schedule: create or update it, inspect it, pause and resume it,
+ * run it now, or delete it. From `client.schedule(name)`.
+ */
+export class ScheduleHandle {
+  constructor(
+    private readonly client: Client,
+    readonly name: string,
+  ) {}
+
+  private get path(): string {
+    return `/schedules/${pathSegment(this.name)}`;
+  }
+
+  /**
+   * Create the schedule, or update its settings if they differ (requires
+   * namespace `admin` role): the cluster publishes to its subject once per
+   * tick (interval or cron), from one node.
+   */
+  async ensure(spec: ScheduleSpec): Promise<AppliedSchedule> {
+    const answer = await this.client.adminRequest('PUT', this.path, serializeSchedule(spec));
+    if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
+    const data = answer.json() as Record<string, unknown>;
+    return {
+      applied: parseApplied(data.applied),
+      schedule: parseScheduleInfo((data.schedule ?? {}) as Record<string, unknown>),
+    };
+  }
+
+  /** The schedule's settings and state (`null` if it does not exist). */
+  async info(): Promise<ScheduleInfo | null> {
+    const answer = await this.client.adminRequest('GET', this.path);
+    if (answer.ok) return parseScheduleInfo(answer.json() as Record<string, unknown>);
+    if (answer.status === 404) return null;
+    throw new ResourceError(answer.status, extractAnswerError(answer));
+  }
+
+  /** Pause the schedule (requires namespace `admin` role). */
+  pause(): Promise<ScheduleInfo> {
+    return this.action('pause');
+  }
+
+  /** Resume the paused schedule from its next tick (requires namespace `admin` role). */
+  resume(): Promise<ScheduleInfo> {
+    return this.action('resume');
+  }
+
+  /** Publish the schedule's message now, outside its ticks (read-write access). */
+  run(): Promise<ScheduleInfo> {
+    return this.action('run');
+  }
+
+  /** Delete the schedule (requires namespace `admin` role): `false` if it did not exist. */
+  async delete(): Promise<boolean> {
+    const answer = await this.client.adminRequest('DELETE', this.path);
+    if (answer.ok) return true;
+    if (answer.status === 404) return false;
+    throw new ResourceError(answer.status, extractAnswerError(answer));
+  }
+
+  private async action(action: 'pause' | 'resume' | 'run'): Promise<ScheduleInfo> {
+    const answer = await this.client.adminRequest('POST', `${this.path}/${action}`);
+    if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
+    return parseScheduleInfo(answer.json() as Record<string, unknown>);
   }
 }
 
@@ -711,24 +862,29 @@ export class QueueHandle {
     return this.client._queuePauseAction(this.name, 'resume');
   }
 
+  /** Open a named consumer of this queue. Clients using the same name share its messages. */
   consumer(name: string): Consumer {
-    return this.client.consumer(this.name, name);
+    return new Consumer(this.client, this.name, name);
   }
 
+  /** @deprecated Use `consumer(name).setControls(…)`. */
   setConsumerControls(consumer: string, controls: QueueControls): Promise<ConsumerInfo | null> {
-    return this.client._setConsumerControls(this.name, consumer, controls);
+    return this.consumer(consumer).setControls(controls);
   }
 
+  /** @deprecated Use `consumer(name).pause()`. */
   pauseConsumer(consumer: string): Promise<ConsumerInfo | null> {
-    return this.client._consumerPauseAction(this.name, consumer, 'pause');
+    return this.consumer(consumer).pause();
   }
 
+  /** @deprecated Use `consumer(name).resume()`. */
   resumeConsumer(consumer: string): Promise<ConsumerInfo | null> {
-    return this.client._consumerPauseAction(this.name, consumer, 'resume');
+    return this.consumer(consumer).resume();
   }
 
+  /** @deprecated Use `consumer(name).delete()`. */
   deleteConsumer(consumer: string): Promise<boolean> {
-    return this.client._deleteConsumer(this.name, consumer);
+    return this.consumer(consumer).delete();
   }
 }
 
@@ -749,7 +905,7 @@ export interface MessageLease extends Disposable, AsyncDisposable {
 }
 
 export interface KvIncrOptions {
-  /** Time to live in seconds (`0`: forever; omitted: key-value default). Same rule as `put`. */
+  /** Time to live in seconds (`0`: forever; omitted: KV store default). Same rule as `put`. */
   ttlSecs?: number;
   /** Force an immediate WAL `fdatasync` on leader and every in-sync replica before confirming. */
   sync?: boolean;
@@ -772,8 +928,8 @@ function toSignedI64(delta: number | bigint): bigint {
   return BigInt(delta);
 }
 
-/** Handle to one key-value store in the client's namespace. */
-export class Kv {
+/** Handle to one KV store in the client's namespace. */
+export class KvStore {
   constructor(
     private client: Client,
     readonly name: string,
@@ -864,7 +1020,17 @@ export class Kv {
   scanStale(opts: Omit<KvScanOptions, 'stale'> = {}): Promise<KvScanResult> {
     return this.scan({ ...opts, stale: true });
   }
+
+  /** Write or delete several keys atomically: all of the writes happen or none. Returns the version of each. */
+  batch(writes: readonly KvWrite[], opts?: { sync?: boolean }): Promise<bigint[]> {
+    return this.client._kvBatch(this.name, writes, opts);
+  }
 }
+
+/** @deprecated The older name of {@link KvStore}. */
+export const Kv = KvStore;
+/** @deprecated The older name of {@link KvStore}. */
+export type Kv = KvStore;
 
 class WrappedKvValue implements KvValue {
   readonly version: bigint;
@@ -949,7 +1115,7 @@ function dispatchSearchChunk(
 
 export type ResourceApplied = 'created' | 'updated' | 'unchanged';
 export type ResourceTier = 'durable' | 'memory';
-export type KvWhenFull = 'reject' | 'evict';
+export type KvStoreWhenFull = 'reject' | 'evict';
 export type ReadReplicasSetting = number | 'all';
 
 /**
@@ -957,35 +1123,46 @@ export type ReadReplicasSetting = number | 'all';
  * (node failures to survive, `1` or `2`) and `readReplicas` default to the
  * namespace's, else `1` and none, and are refused when the nodes cannot hold them.
  */
-export interface EnsureKvOptions {
+export interface EnsureKvStoreOptions {
   tier?: ResourceTier;
   tolerance?: number;
   readReplicas?: ReadReplicasSetting;
   ttlSecs?: number;
   maxBytes?: number;
-  whenFull?: KvWhenFull;
+  whenFull?: KvStoreWhenFull;
   publishTo?: string | null;
 }
 
-export interface KvInfo {
+export interface KvStoreInfo {
   name: string;
   tier: ResourceTier;
-  /** Set on the key-value itself (`null`: inherited). */
+  /** Set on the KV store itself (`null`: inherited). */
   tolerance: number | null;
-  /** Set on the key-value itself (`null`: inherited). */
+  /** Set on the KV store itself (`null`: inherited). */
   readReplicas: ReadReplicasSetting | null;
   ttlSecs: number;
   maxBytes: number;
-  whenFull: KvWhenFull;
+  whenFull: KvStoreWhenFull;
   publishTo: string | null;
   createdAt: Date;
   createdBy: string;
 }
 
-export interface AppliedKv {
+export interface AppliedKvStore {
   applied: ResourceApplied;
-  kv: KvInfo;
+  kvStore: KvStoreInfo;
+  /** @deprecated The older name of `kvStore`. */
+  kv: KvStoreInfo;
 }
+
+/** @deprecated The older name of {@link KvStoreWhenFull}. */
+export type KvWhenFull = KvStoreWhenFull;
+/** @deprecated The older name of {@link EnsureKvStoreOptions}. */
+export type EnsureKvOptions = EnsureKvStoreOptions;
+/** @deprecated The older name of {@link KvStoreInfo}. */
+export type KvInfo = KvStoreInfo;
+/** @deprecated The older name of {@link AppliedKvStore}. */
+export type AppliedKv = AppliedKvStore;
 
 export interface RateLimit {
   /** Maximum deliveries per interval (`0`: unlimited). */
@@ -1265,7 +1442,7 @@ function parseApplied(v: unknown): ResourceApplied {
   return v === 'created' || v === 'updated' || v === 'unchanged' ? v : 'unchanged';
 }
 
-function parseKvInfo(raw: Record<string, unknown>): KvInfo {
+function parseKvInfo(raw: Record<string, unknown>): KvStoreInfo {
   return {
     name: String(raw.name ?? ''),
     tier: raw.tier === 'memory' ? 'memory' : 'durable',
@@ -2454,15 +2631,28 @@ export class Client {
     return [...this.routes.values()].map((e) => e.route);
   }
 
-  /** Open a handle to key-value `name` in this connection's namespace. */
-  kv(name: string): Kv {
-    return new Kv(this, name);
+  /** Open a handle to KV store `name` in this connection's namespace. */
+  kvStore(name: string): KvStore {
+    return new KvStore(this, name);
   }
 
-  /** Write or delete several keys of one key-value atomically (every item names the same `kv`). */
-  async kvBatch(items: KvBatchWrite[], opts?: { sync?: boolean }): Promise<bigint[]> {
+  /** @deprecated The older name of `kvStore`. */
+  kv(name: string): KvStore {
+    return this.kvStore(name);
+  }
+
+  /** @deprecated Use `kvStore(name).batch(writes)`; here every item names the same KV store. */
+  kvBatch(items: KvBatchWrite[], opts?: { sync?: boolean }): Promise<bigint[]> {
+    return this._kvBatch(items[0]?.kv ?? '', items, opts);
+  }
+
+  /** Internal: `KvStore.batch`, and `kvBatch`, whose items name their KV store. */
+  async _kvBatch(
+    store: string,
+    items: readonly (KvWrite & { kv?: string })[],
+    opts?: { sync?: boolean },
+  ): Promise<bigint[]> {
     if (items.length === 0) throw new KvError('a batch has 1 to 1000 writes', 6);
-    const firstKv = items[0]!.kv;
     const wireItems: KvBatchItem[] = items.map((item) => {
       const key = typeof item.key === 'string' ? utf8.encode(item.key) : item.key;
       const value =
@@ -2473,16 +2663,16 @@ export class Client {
             : item.value;
       const h = item.headers;
       const headers = !h ? EMPTY_HEADERS : Array.isArray(h) ? h : Object.entries(h);
-      return { kv: item.kv, key, headers, value, expect: item.expect, ttl: wholeSecs('ttlSecs', item.ttlSecs) };
+      return { kv: item.kv ?? store, key, headers, value, expect: item.expect, ttl: wholeSecs('ttlSecs', item.ttlSecs) };
     });
-    const reply = await this.kvRequest(firstKv, { op: 'batch', items: wireItems, sync: opts?.sync }, false);
+    const reply = await this.kvRequest(store, { op: 'batch', items: wireItems, sync: opts?.sync }, false);
     if (reply.kind !== 'versions') throw new KvError('unexpected reply', 0);
     return reply.versions;
   }
 
-  /** Open a consumer handle on `queue` under `name`. */
+  /** @deprecated Use `queue(name).consumer(…)`. */
   consumer(queue: string, name: string): Consumer {
-    return new Consumer(this, queue, name);
+    return this.queue(queue).consumer(name);
   }
 
   /**
@@ -2831,6 +3021,20 @@ export class Client {
   }
 
   /** @internal */
+  async _createSnapshot(catalog: string): Promise<{ id: string; idleTimeoutMs: number }> {
+    const reply = await this.sendSearchOp(catalog, sw.encodeCreateSnapshot(catalog), true, true);
+    if (reply.kind !== 'snapshot') throw new sw.SearchError(500, `unexpected search reply: ${reply.kind}`);
+    return reply;
+  }
+
+  /** @internal */
+  async _closeSnapshot(catalog: string, id: string): Promise<boolean> {
+    const reply = await this.sendSearchOp(catalog, sw.encodeCloseSnapshot(catalog, id), true, true);
+    if (reply.kind !== 'deleted') throw new sw.SearchError(500, `unexpected search reply: ${reply.kind}`);
+    return reply.deleted;
+  }
+
+  /** @internal */
   async _searchCollection<T = Record<string, unknown>>(
     catalog: string,
     collection: string,
@@ -2966,56 +3170,61 @@ export class Client {
 
   /**
    * The namespace admin handle: `provision(manifest)` creates or updates
-   * databases, catalogs, key-values and queues, and `delete*` removes them
+   * databases, catalogs, KV stores and queues, and `delete*` removes them
    * (needs a namespace `admin` token).
    */
   admin(): NamespaceAdmin {
     return new NamespaceAdmin(this);
   }
 
-  /** Inspect live outbox backlog, lane delivery metrics, and recent drops for a SQL database. */
-  async outboxStatus(database: string): Promise<OutboxStatus> {
-    const answer = await this.adminRequest('GET', `/databases/${pathSegment(database)}/outbox`);
-    if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
-    return parseOutboxStatus((answer.json() ?? {}) as Record<string, unknown>);
+  /** Open a handle to SQL database `name` in this namespace. */
+  db(name: string): DatabaseHandle {
+    return new DatabaseHandle(this, name);
   }
 
-  /** Inspect live `CREATE SYNC` status and schema compatibility diagnostics for a SQL database. */
-  async syncStatus(database: string): Promise<SyncsStatus> {
-    const answer = await this.adminRequest('GET', `/databases/${pathSegment(database)}/syncs`);
-    if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
-    return parseSyncsStatus((answer.json() ?? {}) as Record<string, unknown>);
+  /** @deprecated Use `db(name).outboxStatus()`. */
+  outboxStatus(database: string): Promise<OutboxStatus> {
+    return this.db(database).outboxStatus();
   }
 
-  /** Alias for `syncStatus(database)`. */
+  /** @deprecated Use `db(name).syncsStatus()`. */
+  syncStatus(database: string): Promise<SyncsStatus> {
+    return this.db(database).syncsStatus();
+  }
+
+  /** @deprecated Use `db(name).syncsStatus()`. */
   syncsStatus(database: string): Promise<SyncsStatus> {
-    return this.syncStatus(database);
+    return this.db(database).syncsStatus();
   }
 
-  /** Wait until a SQL database's outbox drains through `opts.lsn` (or current LSN). */
-  async waitOutbox(database: string, opts?: WaitOutboxOptions): Promise<WaitOutboxResult> {
-    const timeoutMs = opts?.timeoutMs !== undefined ? opts.timeoutMs + 5_000 : undefined;
-    const answer = await this.adminRequest(
-      'POST',
-      `/databases/${pathSegment(database)}/outbox/wait`,
-      serializeWaitOutbox(opts),
-      timeoutMs,
-    );
-    if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
-    return parseWaitOutboxResult((answer.json() ?? {}) as Record<string, unknown>);
+  /** @deprecated Use `db(name).waitOutbox(…)`. */
+  waitOutbox(database: string, opts?: WaitOutboxOptions): Promise<WaitOutboxResult> {
+    return this.db(database).waitOutbox(opts);
   }
 
-  /** Wait until a named `CREATE SYNC` catches up through `opts.lsn` (or current LSN). */
-  async waitSync(database: string, sync: string, opts?: WaitSyncOptions): Promise<WaitOutboxResult> {
-    const timeoutMs = opts?.timeoutMs !== undefined ? opts.timeoutMs + 5_000 : undefined;
-    const answer = await this.adminRequest(
-      'POST',
-      `/databases/${pathSegment(database)}/syncs/${pathSegment(sync)}/wait`,
-      serializeWaitSync(opts),
-      timeoutMs,
-    );
-    if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
-    return parseWaitOutboxResult((answer.json() ?? {}) as Record<string, unknown>);
+  /** @deprecated Use `db(name).waitSync(…)`. */
+  waitSync(database: string, sync: string, opts?: WaitSyncOptions): Promise<WaitOutboxResult> {
+    return this.db(database).waitSync(sync, opts);
+  }
+
+  /** @deprecated Use `db(name).sql(…)`. */
+  sql(database: string, query: string | Bound, values?: readonly SqlParam[], opts?: SqlOptions): Promise<SqlAnswer> {
+    return this.db(database).sql(query, values, opts);
+  }
+
+  /** @deprecated Use `db(name).sqlStream(…)`. */
+  sqlStream(database: string, query: string | Bound, values?: readonly SqlParam[], opts?: SqlOptions): SqlStream {
+    return this.db(database).sqlStream(query, values, opts);
+  }
+
+  /** @deprecated Use `db(name).sqlStreamStale(…)`. */
+  sqlStreamStale(
+    database: string,
+    query: string | Bound,
+    values?: readonly SqlParam[],
+    opts?: { minLsn?: number | bigint },
+  ): SqlStream {
+    return this.db(database).sqlStreamStale(query, values, opts);
   }
 
   /** The namespace this client serves. */
@@ -3023,8 +3232,8 @@ export class Client {
     return this.opts.namespace;
   }
 
-  /** Declaratively ensure a key-value exists in this namespace (requires namespace `admin` role). */
-  async _ensureKv(name: string, opts?: EnsureKvOptions): Promise<AppliedKv> {
+  /** Declaratively ensure a KV store exists in this namespace (requires namespace `admin` role). */
+  async _ensureKv(name: string, opts?: EnsureKvStoreOptions): Promise<AppliedKvStore> {
     const payload: Record<string, unknown> = {};
     if (opts?.tier !== undefined) payload.tier = opts.tier;
     if (opts?.tolerance !== undefined) payload.tolerance = opts.tolerance;
@@ -3036,18 +3245,24 @@ export class Client {
     const answer = await this.adminRequest('PUT', `/kvs/${pathSegment(name)}`, payload);
     if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
     const data = answer.json() as Record<string, unknown>;
-    return { applied: parseApplied(data.applied), kv: parseKvInfo((data.kv ?? {}) as Record<string, unknown>) };
+    const kvStore = parseKvInfo((data.kv ?? {}) as Record<string, unknown>);
+    return { applied: parseApplied(data.applied), kvStore, kv: kvStore };
   }
 
-  /** List key-values in this namespace. */
-  async listKvs(): Promise<KvInfo[]> {
+  /** List KV stores in this namespace. */
+  async listKvStores(): Promise<KvStoreInfo[]> {
     const answer = await this.adminRequest('GET', '/kvs');
     if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
     const data = answer.json() as { kvs?: Record<string, unknown>[] };
     return (data.kvs ?? []).map(parseKvInfo);
   }
 
-  /** Delete a key-value from this namespace (`true` if deleted, `false` if absent). */
+  /** @deprecated The older name of `listKvStores`. */
+  listKvs(): Promise<KvStoreInfo[]> {
+    return this.listKvStores();
+  }
+
+  /** Delete a KV store from this namespace (`true` if deleted, `false` if absent). */
   async _deleteKv(name: string): Promise<boolean> {
     const answer = await this.adminRequest('DELETE', `/kvs/${pathSegment(name)}`);
     if (answer.ok) return true;
@@ -3322,12 +3537,8 @@ export class Client {
     throw new ResourceError(answer.status, extractAnswerError(answer));
   }
 
-  /**
-   * Run `sql` on `database` in this connection's namespace, routed directly
-   * to the database's primary (or round-robin across voters & read replicas
-   * when `opts.stale` is true and no `session` is open).
-   */
-  async sql(database: string, query: string | Bound, values?: readonly SqlParam[], opts?: SqlOptions): Promise<SqlAnswer> {
+  /** @internal Behind `DatabaseHandle.sql`. */
+  async _sql(database: string, query: string | Bound, values?: readonly SqlParam[], opts?: SqlOptions): Promise<SqlAnswer> {
     const [sql, params] = resolveSql(query, values);
     const deadline = nowMs() + 8_000;
     let wait = 50;
@@ -3369,12 +3580,8 @@ export class Client {
     });
   }
 
-  /**
-   * Stream row batches for `sql` on `database` (~512 KiB per wire frame; oversized
-   * single rows arrive as 1-row batches). Breaking out of `for await` or calling
-   * `stream.cancel()` sends `T_SQL_CANCEL`.
-   */
-  sqlStream(database: string, query: string | Bound, values?: readonly SqlParam[], opts?: SqlOptions): SqlStream {
+  /** @internal Behind `DatabaseHandle.sqlStream`. */
+  _sqlStream(database: string, query: string | Bound, values?: readonly SqlParam[], opts?: SqlOptions): SqlStream {
     const [sql, params] = resolveSql(query, values);
     const client = this;
     const stale = Boolean(opts?.stale) && opts?.session === undefined;
@@ -3467,16 +3674,6 @@ export class Client {
         return iterate();
       },
     };
-  }
-
-  /** Shorthand for a streaming stale read on `database` routed across voting and read replicas. */
-  sqlStreamStale(
-    database: string,
-    sql: string | Bound,
-    params?: readonly SqlParam[],
-    opts?: { minLsn?: number | bigint },
-  ): SqlStream {
-    return this.sqlStream(database, sql, params, { stale: true, minLsn: opts?.minLsn });
   }
 
   /** Internal key-value request routed directly to leader or round-robin reader. */
@@ -3827,17 +4024,11 @@ export class Client {
   }
 
   /**
-   * Declaratively ensure a schedule exists in this namespace (requires namespace `admin` role): the
-   * cluster publishes to its subject once per tick (interval or cron), from one node.
+   * Open a handle to schedule `name` in this namespace: create or update it,
+   * inspect it, pause and resume it, run it now, or delete it.
    */
-  async ensureSchedule(name: string, spec: ScheduleSpec): Promise<AppliedSchedule> {
-    const answer = await this.adminRequest('PUT', `/schedules/${pathSegment(name)}`, serializeSchedule(spec));
-    if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
-    const data = answer.json() as Record<string, unknown>;
-    return {
-      applied: parseApplied(data.applied),
-      schedule: parseScheduleInfo((data.schedule ?? {}) as Record<string, unknown>),
-    };
+  schedule(name: string): ScheduleHandle {
+    return new ScheduleHandle(this, name);
   }
 
   /** List this namespace's schedules, with their state. */
@@ -3848,33 +4039,29 @@ export class Client {
     return (data.schedules ?? []).map(parseScheduleInfo);
   }
 
-  /** Delete a schedule (`true` if deleted, `false` if absent). */
-  async deleteSchedule(name: string): Promise<boolean> {
-    const answer = await this.adminRequest('DELETE', `/schedules/${pathSegment(name)}`);
-    if (answer.ok) return true;
-    if (answer.status === 404) return false;
-    throw new ResourceError(answer.status, extractAnswerError(answer));
+  /** @deprecated Use `schedule(name).ensure(…)`. */
+  ensureSchedule(name: string, spec: ScheduleSpec): Promise<AppliedSchedule> {
+    return this.schedule(name).ensure(spec);
   }
 
-  /** Pause a schedule (requires namespace `admin` role). */
+  /** @deprecated Use `schedule(name).delete()`. */
+  deleteSchedule(name: string): Promise<boolean> {
+    return this.schedule(name).delete();
+  }
+
+  /** @deprecated Use `schedule(name).pause()`. */
   pauseSchedule(name: string): Promise<ScheduleInfo> {
-    return this.scheduleAction(name, 'pause');
+    return this.schedule(name).pause();
   }
 
-  /** Resume a paused schedule from its next tick (requires namespace `admin` role). */
+  /** @deprecated Use `schedule(name).resume()`. */
   resumeSchedule(name: string): Promise<ScheduleInfo> {
-    return this.scheduleAction(name, 'resume');
+    return this.schedule(name).resume();
   }
 
-  /** Publish a schedule's message now, outside its ticks (read-write access). */
+  /** @deprecated Use `schedule(name).run()`. */
   runSchedule(name: string): Promise<ScheduleInfo> {
-    return this.scheduleAction(name, 'run');
-  }
-
-  private async scheduleAction(name: string, action: string): Promise<ScheduleInfo> {
-    const answer = await this.adminRequest('POST', `/schedules/${pathSegment(name)}/${action}`);
-    if (!answer.ok) throw new ResourceError(answer.status, extractAnswerError(answer));
-    return parseScheduleInfo(answer.json() as Record<string, unknown>);
+    return this.schedule(name).run();
   }
 
   /** Subscribe to a subject or pattern (`*` matches one token, `>` the rest). */
@@ -4211,6 +4398,32 @@ export class Client {
   }
 }
 
+async function runInSnapshot<T>(
+  catalog: CatalogHandle,
+  take: () => Promise<{ id: string; idleTimeoutMs: number }>,
+  close: (id: string) => Promise<unknown>,
+  fn: (snap: sw.CatalogSnapshot) => Promise<T>,
+): Promise<T> {
+  const { id, idleTimeoutMs } = await take();
+  try {
+    return await fn({
+      id,
+      idleTimeoutMs,
+      collection: (name) => {
+        const live = catalog.collection(name);
+        return {
+          catalog: live.catalog,
+          name: live.name,
+          search: (query = {}) => live.search({ ...query, snapshot: id }),
+        };
+      },
+    });
+  } finally {
+    // One that cannot be closed ends by itself.
+    await close(id).catch(() => {});
+  }
+}
+
 export class CatalogHandle implements sw.Catalog {
   constructor(
     private readonly client: Client,
@@ -4235,6 +4448,15 @@ export class CatalogHandle implements sw.Catalog {
 
   deleteCollection(name: string): Promise<boolean> {
     return this.client._deleteCollection(this.name, name);
+  }
+
+  snapshot<T>(fn: (snap: sw.CatalogSnapshot) => Promise<T>): Promise<T> {
+    return runInSnapshot(
+      this,
+      () => this.client._createSnapshot(this.name),
+      (id) => this.client._closeSnapshot(this.name, id),
+      fn,
+    );
   }
 
   collection(name: string): sw.Collection {

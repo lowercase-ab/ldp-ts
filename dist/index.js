@@ -138,10 +138,12 @@ function resolveQuery(q) {
 // clients/ts/src/provision.ts
 function provisionContainerNames(opts) {
   const namesOf = (v) => !v ? [] : Array.isArray(v) ? [...v] : Object.keys(v);
+  const kvStores = [...new Set([...namesOf(opts.kvStores), ...namesOf(opts.kvs)])];
   return {
     databases: namesOf(opts.databases),
     catalogs: namesOf(opts.catalogs),
-    kvs: namesOf(opts.kvs),
+    kvStores,
+    kvs: kvStores,
     queues: opts.queues ? Object.keys(opts.queues) : []
   };
 }
@@ -153,7 +155,8 @@ function entriesOf(v) {
   return Object.entries(v);
 }
 async function runProvision(client, opts) {
-  const report = { databases: [], catalogs: [], kvs: [], queues: [] };
+  const kvStores = [];
+  const report = { databases: [], catalogs: [], kvStores, kvs: kvStores, queues: [] };
   for (const [name, spec] of entriesOf(opts.databases)) {
     const res = await client._ensureDatabase(name, spec);
     report.databases.push({ name, applied: res.applied, database: res.database });
@@ -162,9 +165,9 @@ async function runProvision(client, opts) {
     const res = await client._ensureCatalog(name, spec);
     report.catalogs.push({ name, applied: res.applied, catalog: res.catalog });
   }
-  for (const [name, spec] of entriesOf(opts.kvs)) {
+  for (const [name, spec] of [...entriesOf(opts.kvStores), ...entriesOf(opts.kvs)]) {
     const res = await client._ensureKv(name, spec);
-    report.kvs.push({ name, applied: res.applied, kv: res.kv });
+    kvStores.push({ name, applied: res.applied, kvStore: res.kv, kv: res.kv });
   }
   for (const [name, spec] of Object.entries(opts.queues ?? {})) {
     const res = await client._ensureQueue(name, spec);
@@ -190,8 +193,11 @@ class NamespaceAdmin {
   deleteCatalog(name) {
     return this.client._deleteCatalog(name);
   }
-  deleteKv(name) {
+  deleteKvStore(name) {
     return this.client._deleteKv(name);
+  }
+  deleteKv(name) {
+    return this.deleteKvStore(name);
   }
   deleteQueue(name) {
     return this.client._deleteQueue(name);
@@ -365,6 +371,7 @@ function parseKvEvent(msg) {
     key = new Uint8Array(Buffer.from(clean, "base64"));
   }
   return {
+    kvStore: kv,
     kv,
     key,
     keyText: () => kvEventDecoder.decode(key),
@@ -1890,6 +1897,8 @@ var OP_IMPORT_DOCS = 10;
 var OP_SEARCH = 11;
 var OP_MULTI_SEARCH = 12;
 var OP_DIFF_SCHEMA = 13;
+var OP_CREATE_SNAPSHOT = 14;
+var OP_CLOSE_SNAPSHOT = 15;
 var REPLY_ERROR = 0;
 var REPLY_COLLECTIONS = 1;
 var REPLY_COLLECTION = 2;
@@ -1901,6 +1910,7 @@ var REPLY_IMPORT_RESULT = 7;
 var REPLY_SEARCH_RESULT = 8;
 var REPLY_MULTI_SEARCH_RESULT = 9;
 var REPLY_SCHEMA_DIFF = 10;
+var REPLY_SNAPSHOT = 11;
 var textEncoder = new TextEncoder;
 var textDecoder = new TextDecoder;
 
@@ -2279,6 +2289,8 @@ function putSearchQuery(w, query) {
     flags |= 1 << 11;
   if (q.link && q.link.length > 0)
     flags |= 1 << 12;
+  if (q.snapshot !== undefined)
+    flags |= 1 << 13;
   w.u16(flags);
   if (q.q !== undefined)
     w.vstr(q.q);
@@ -2370,6 +2382,8 @@ function putSearchQuery(w, query) {
       w.vstrs(l.fields);
     }
   }
+  if (q.snapshot !== undefined)
+    w.vstr(q.snapshot);
 }
 function getSearchResult(r) {
   const found = r.u64();
@@ -2552,6 +2566,19 @@ function encodeDiffSchema(catalog, name, spec) {
   putFieldSpecs(w, spec.fields);
   return w.finish();
 }
+function encodeCreateSnapshot(catalog) {
+  const w = new Writer2(64);
+  w.u8(OP_CREATE_SNAPSHOT);
+  w.vstr(catalog);
+  return w.finish();
+}
+function encodeCloseSnapshot(catalog, snapshot) {
+  const w = new Writer2(128);
+  w.u8(OP_CLOSE_SNAPSHOT);
+  w.vstr(catalog);
+  w.vstr(snapshot);
+  return w.finish();
+}
 function decodeSearchReply(buf) {
   const r = new Reader2(buf);
   const tag = r.u8();
@@ -2632,6 +2659,8 @@ function decodeSearchReply(buf) {
         diff: { exists, inSync, schemaVersion, added, removed, changed, unchanged, reindexRequired }
       };
     }
+    case REPLY_SNAPSHOT:
+      return { kind: "snapshot", id: r.vstr(), idleTimeoutMs: r.u32() };
     default:
       throw new Error(`unknown search reply tag ${tag}`);
   }
@@ -2893,16 +2922,16 @@ class Consumer {
     };
   }
   pause() {
-    return this.client.queue(this.queue).pauseConsumer(this.name);
+    return this.client._consumerPauseAction(this.queue, this.name, "pause");
   }
   resume() {
-    return this.client.queue(this.queue).resumeConsumer(this.name);
+    return this.client._consumerPauseAction(this.queue, this.name, "resume");
   }
   setControls(controls) {
-    return this.client.queue(this.queue).setConsumerControls(this.name, controls);
+    return this.client._setConsumerControls(this.queue, this.name, controls);
   }
   delete() {
-    return this.client.queue(this.queue).deleteConsumer(this.name);
+    return this.client._deleteConsumer(this.queue, this.name);
   }
 }
 function toBigIntSeq(v) {
@@ -2911,6 +2940,106 @@ function toBigIntSeq(v) {
 function assertQueueSeg(what, value) {
   if (!value || value.includes("/") || value.includes("?") || value.includes("#")) {
     throw new TypeError(`invalid ${what} name '${value}'`);
+  }
+}
+
+class DatabaseHandle {
+  client;
+  name;
+  constructor(client, name) {
+    this.client = client;
+    this.name = name;
+  }
+  sql(query, values, opts) {
+    return this.client._sql(this.name, query, values, opts);
+  }
+  sqlStale(query, values, opts) {
+    return this.sql(query, values, { stale: true, minLsn: opts?.minLsn });
+  }
+  sqlStream(query, values, opts) {
+    return this.client._sqlStream(this.name, query, values, opts);
+  }
+  sqlStreamStale(query, values, opts) {
+    return this.sqlStream(query, values, { stale: true, minLsn: opts?.minLsn });
+  }
+  async outboxStatus() {
+    const answer = await this.client.adminRequest("GET", `/databases/${pathSegment(this.name)}/outbox`);
+    if (!answer.ok)
+      throw new ResourceError(answer.status, extractAnswerError(answer));
+    return parseOutboxStatus(answer.json() ?? {});
+  }
+  async syncsStatus() {
+    const answer = await this.client.adminRequest("GET", `/databases/${pathSegment(this.name)}/syncs`);
+    if (!answer.ok)
+      throw new ResourceError(answer.status, extractAnswerError(answer));
+    return parseSyncsStatus(answer.json() ?? {});
+  }
+  async waitOutbox(opts) {
+    const timeoutMs = opts?.timeoutMs !== undefined ? opts.timeoutMs + 5000 : undefined;
+    const answer = await this.client.adminRequest("POST", `/databases/${pathSegment(this.name)}/outbox/wait`, serializeWaitOutbox(opts), timeoutMs);
+    if (!answer.ok)
+      throw new ResourceError(answer.status, extractAnswerError(answer));
+    return parseWaitOutboxResult(answer.json() ?? {});
+  }
+  async waitSync(sync, opts) {
+    const timeoutMs = opts?.timeoutMs !== undefined ? opts.timeoutMs + 5000 : undefined;
+    const answer = await this.client.adminRequest("POST", `/databases/${pathSegment(this.name)}/syncs/${pathSegment(sync)}/wait`, serializeWaitSync(opts), timeoutMs);
+    if (!answer.ok)
+      throw new ResourceError(answer.status, extractAnswerError(answer));
+    return parseWaitOutboxResult(answer.json() ?? {});
+  }
+}
+
+class ScheduleHandle {
+  client;
+  name;
+  constructor(client, name) {
+    this.client = client;
+    this.name = name;
+  }
+  get path() {
+    return `/schedules/${pathSegment(this.name)}`;
+  }
+  async ensure(spec) {
+    const answer = await this.client.adminRequest("PUT", this.path, serializeSchedule(spec));
+    if (!answer.ok)
+      throw new ResourceError(answer.status, extractAnswerError(answer));
+    const data = answer.json();
+    return {
+      applied: parseApplied(data.applied),
+      schedule: parseScheduleInfo(data.schedule ?? {})
+    };
+  }
+  async info() {
+    const answer = await this.client.adminRequest("GET", this.path);
+    if (answer.ok)
+      return parseScheduleInfo(answer.json());
+    if (answer.status === 404)
+      return null;
+    throw new ResourceError(answer.status, extractAnswerError(answer));
+  }
+  pause() {
+    return this.action("pause");
+  }
+  resume() {
+    return this.action("resume");
+  }
+  run() {
+    return this.action("run");
+  }
+  async delete() {
+    const answer = await this.client.adminRequest("DELETE", this.path);
+    if (answer.ok)
+      return true;
+    if (answer.status === 404)
+      return false;
+    throw new ResourceError(answer.status, extractAnswerError(answer));
+  }
+  async action(action) {
+    const answer = await this.client.adminRequest("POST", `${this.path}/${action}`);
+    if (!answer.ok)
+      throw new ResourceError(answer.status, extractAnswerError(answer));
+    return parseScheduleInfo(answer.json());
   }
 }
 
@@ -2956,19 +3085,19 @@ class QueueHandle {
     return this.client._queuePauseAction(this.name, "resume");
   }
   consumer(name) {
-    return this.client.consumer(this.name, name);
+    return new Consumer(this.client, this.name, name);
   }
   setConsumerControls(consumer, controls) {
-    return this.client._setConsumerControls(this.name, consumer, controls);
+    return this.consumer(consumer).setControls(controls);
   }
   pauseConsumer(consumer) {
-    return this.client._consumerPauseAction(this.name, consumer, "pause");
+    return this.consumer(consumer).pause();
   }
   resumeConsumer(consumer) {
-    return this.client._consumerPauseAction(this.name, consumer, "resume");
+    return this.consumer(consumer).resume();
   }
   deleteConsumer(consumer) {
-    return this.client._deleteConsumer(this.name, consumer);
+    return this.consumer(consumer).delete();
   }
 }
 var I64_MIN2 = -(1n << 63n);
@@ -2984,7 +3113,7 @@ function toSignedI64(delta) {
   return BigInt(delta);
 }
 
-class Kv {
+class KvStore {
   client;
   name;
   constructor(client, name) {
@@ -3051,7 +3180,11 @@ class Kv {
   scanStale(opts = {}) {
     return this.scan({ ...opts, stale: true });
   }
+  batch(writes, opts) {
+    return this.client._kvBatch(this.name, writes, opts);
+  }
 }
+var Kv = KvStore;
 
 class WrappedKvValue {
   version;
@@ -4137,27 +4270,32 @@ class Client {
   get currentRoutes() {
     return [...this.routes.values()].map((e) => e.route);
   }
-  kv(name) {
-    return new Kv(this, name);
+  kvStore(name) {
+    return new KvStore(this, name);
   }
-  async kvBatch(items, opts) {
+  kv(name) {
+    return this.kvStore(name);
+  }
+  kvBatch(items, opts) {
+    return this._kvBatch(items[0]?.kv ?? "", items, opts);
+  }
+  async _kvBatch(store, items, opts) {
     if (items.length === 0)
       throw new KvError("a batch has 1 to 1000 writes", 6);
-    const firstKv = items[0].kv;
     const wireItems = items.map((item) => {
       const key = typeof item.key === "string" ? utf82.encode(item.key) : item.key;
       const value = item.value === undefined || item.value === null ? null : typeof item.value === "string" ? utf82.encode(item.value) : item.value;
       const h = item.headers;
       const headers = !h ? EMPTY_HEADERS : Array.isArray(h) ? h : Object.entries(h);
-      return { kv: item.kv, key, headers, value, expect: item.expect, ttl: wholeSecs("ttlSecs", item.ttlSecs) };
+      return { kv: item.kv ?? store, key, headers, value, expect: item.expect, ttl: wholeSecs("ttlSecs", item.ttlSecs) };
     });
-    const reply = await this.kvRequest(firstKv, { op: "batch", items: wireItems, sync: opts?.sync }, false);
+    const reply = await this.kvRequest(store, { op: "batch", items: wireItems, sync: opts?.sync }, false);
     if (reply.kind !== "versions")
       throw new KvError("unexpected reply", 0);
     return reply.versions;
   }
   consumer(queue, name) {
-    return new Consumer(this, queue, name);
+    return this.queue(queue).consumer(name);
   }
   async publishStored(subject, payload = EMPTY_BYTES, opts) {
     if (this.closed)
@@ -4461,6 +4599,18 @@ class Client {
       throw new SearchError(500, `unexpected search reply: ${reply.kind}`);
     return reply.results.map((item) => item.ok ? { ok: true, result: item.result } : { ok: false, error: new SearchError(item.error.code, item.error.message, true) });
   }
+  async _createSnapshot(catalog) {
+    const reply = await this.sendSearchOp(catalog, encodeCreateSnapshot(catalog), true, true);
+    if (reply.kind !== "snapshot")
+      throw new SearchError(500, `unexpected search reply: ${reply.kind}`);
+    return reply;
+  }
+  async _closeSnapshot(catalog, id) {
+    const reply = await this.sendSearchOp(catalog, encodeCloseSnapshot(catalog, id), true, true);
+    if (reply.kind !== "deleted")
+      throw new SearchError(500, `unexpected search reply: ${reply.kind}`);
+    return reply.deleted;
+  }
   async _searchCollection(catalog, collection, query = {}) {
     const reply = await this.sendSearchOp(catalog, encodeSearch2(catalog, collection, query), true, true);
     if (reply.kind !== "search_result")
@@ -4566,34 +4716,32 @@ class Client {
   admin() {
     return new NamespaceAdmin(this);
   }
-  async outboxStatus(database) {
-    const answer = await this.adminRequest("GET", `/databases/${pathSegment(database)}/outbox`);
-    if (!answer.ok)
-      throw new ResourceError(answer.status, extractAnswerError(answer));
-    return parseOutboxStatus(answer.json() ?? {});
+  db(name) {
+    return new DatabaseHandle(this, name);
   }
-  async syncStatus(database) {
-    const answer = await this.adminRequest("GET", `/databases/${pathSegment(database)}/syncs`);
-    if (!answer.ok)
-      throw new ResourceError(answer.status, extractAnswerError(answer));
-    return parseSyncsStatus(answer.json() ?? {});
+  outboxStatus(database) {
+    return this.db(database).outboxStatus();
+  }
+  syncStatus(database) {
+    return this.db(database).syncsStatus();
   }
   syncsStatus(database) {
-    return this.syncStatus(database);
+    return this.db(database).syncsStatus();
   }
-  async waitOutbox(database, opts) {
-    const timeoutMs = opts?.timeoutMs !== undefined ? opts.timeoutMs + 5000 : undefined;
-    const answer = await this.adminRequest("POST", `/databases/${pathSegment(database)}/outbox/wait`, serializeWaitOutbox(opts), timeoutMs);
-    if (!answer.ok)
-      throw new ResourceError(answer.status, extractAnswerError(answer));
-    return parseWaitOutboxResult(answer.json() ?? {});
+  waitOutbox(database, opts) {
+    return this.db(database).waitOutbox(opts);
   }
-  async waitSync(database, sync, opts) {
-    const timeoutMs = opts?.timeoutMs !== undefined ? opts.timeoutMs + 5000 : undefined;
-    const answer = await this.adminRequest("POST", `/databases/${pathSegment(database)}/syncs/${pathSegment(sync)}/wait`, serializeWaitSync(opts), timeoutMs);
-    if (!answer.ok)
-      throw new ResourceError(answer.status, extractAnswerError(answer));
-    return parseWaitOutboxResult(answer.json() ?? {});
+  waitSync(database, sync, opts) {
+    return this.db(database).waitSync(sync, opts);
+  }
+  sql(database, query, values, opts) {
+    return this.db(database).sql(query, values, opts);
+  }
+  sqlStream(database, query, values, opts) {
+    return this.db(database).sqlStream(query, values, opts);
+  }
+  sqlStreamStale(database, query, values, opts) {
+    return this.db(database).sqlStreamStale(query, values, opts);
   }
   get namespace() {
     return this.opts.namespace;
@@ -4618,14 +4766,18 @@ class Client {
     if (!answer.ok)
       throw new ResourceError(answer.status, extractAnswerError(answer));
     const data = answer.json();
-    return { applied: parseApplied(data.applied), kv: parseKvInfo(data.kv ?? {}) };
+    const kvStore = parseKvInfo(data.kv ?? {});
+    return { applied: parseApplied(data.applied), kvStore, kv: kvStore };
   }
-  async listKvs() {
+  async listKvStores() {
     const answer = await this.adminRequest("GET", "/kvs");
     if (!answer.ok)
       throw new ResourceError(answer.status, extractAnswerError(answer));
     const data = answer.json();
     return (data.kvs ?? []).map(parseKvInfo);
+  }
+  listKvs() {
+    return this.listKvStores();
   }
   async _deleteKv(name) {
     const answer = await this.adminRequest("DELETE", `/kvs/${pathSegment(name)}`);
@@ -4883,7 +5035,7 @@ class Client {
       return false;
     throw new ResourceError(answer.status, extractAnswerError(answer));
   }
-  async sql(database, query, values, opts) {
+  async _sql(database, query, values, opts) {
     const [sql, params] = resolveSql(query, values);
     const deadline = nowMs() + 8000;
     let wait = 50;
@@ -4930,7 +5082,7 @@ class Client {
       this.socket.write(frame);
     });
   }
-  sqlStream(database, query, values, opts) {
+  _sqlStream(database, query, values, opts) {
     const [sql, params] = resolveSql(query, values);
     const client = this;
     const stale = Boolean(opts?.stale) && opts?.session === undefined;
@@ -5027,9 +5179,6 @@ class Client {
         return iterate();
       }
     };
-  }
-  sqlStreamStale(database, sql, params, opts) {
-    return this.sqlStream(database, sql, params, { stale: true, minLsn: opts?.minLsn });
   }
   async kvRequest(name, op, stale) {
     const repeatable = op.op === "get" || op.op === "scan";
@@ -5406,15 +5555,8 @@ class Client {
       backoff = Math.min(backoff * 2, 500);
     }
   }
-  async ensureSchedule(name, spec) {
-    const answer = await this.adminRequest("PUT", `/schedules/${pathSegment(name)}`, serializeSchedule(spec));
-    if (!answer.ok)
-      throw new ResourceError(answer.status, extractAnswerError(answer));
-    const data = answer.json();
-    return {
-      applied: parseApplied(data.applied),
-      schedule: parseScheduleInfo(data.schedule ?? {})
-    };
+  schedule(name) {
+    return new ScheduleHandle(this, name);
   }
   async listSchedules() {
     const answer = await this.adminRequest("GET", "/schedules");
@@ -5423,28 +5565,20 @@ class Client {
     const data = answer.json();
     return (data.schedules ?? []).map(parseScheduleInfo);
   }
-  async deleteSchedule(name) {
-    const answer = await this.adminRequest("DELETE", `/schedules/${pathSegment(name)}`);
-    if (answer.ok)
-      return true;
-    if (answer.status === 404)
-      return false;
-    throw new ResourceError(answer.status, extractAnswerError(answer));
+  ensureSchedule(name, spec) {
+    return this.schedule(name).ensure(spec);
+  }
+  deleteSchedule(name) {
+    return this.schedule(name).delete();
   }
   pauseSchedule(name) {
-    return this.scheduleAction(name, "pause");
+    return this.schedule(name).pause();
   }
   resumeSchedule(name) {
-    return this.scheduleAction(name, "resume");
+    return this.schedule(name).resume();
   }
   runSchedule(name) {
-    return this.scheduleAction(name, "run");
-  }
-  async scheduleAction(name, action) {
-    const answer = await this.adminRequest("POST", `/schedules/${pathSegment(name)}/${action}`);
-    if (!answer.ok)
-      throw new ResourceError(answer.status, extractAnswerError(answer));
-    return parseScheduleInfo(answer.json());
+    return this.schedule(name).run();
   }
   subscribe(pattern, handler) {
     if (this.closed)
@@ -5785,6 +5919,26 @@ class Client {
     }
   }
 }
+async function runInSnapshot(catalog, take, close, fn) {
+  const { id, idleTimeoutMs } = await take();
+  try {
+    return await fn({
+      id,
+      idleTimeoutMs,
+      collection: (name) => {
+        const live = catalog.collection(name);
+        return {
+          catalog: live.catalog,
+          name: live.name,
+          search: (query = {}) => live.search({ ...query, snapshot: id })
+        };
+      }
+    });
+  } finally {
+    await close(id).catch(() => {});
+  }
+}
+
 class CatalogHandle {
   client;
   name;
@@ -5806,6 +5960,9 @@ class CatalogHandle {
   }
   deleteCollection(name) {
     return this.client._deleteCollection(this.name, name);
+  }
+  snapshot(fn) {
+    return runInSnapshot(this, () => this.client._createSnapshot(this.name), (id) => this.client._closeSnapshot(this.name, id), fn);
   }
   collection(name) {
     return new CollectionHandle(this.client, this.name, name);
@@ -5885,6 +6042,7 @@ export {
   DLQ_QUEUE_HEADER,
   DLQ_SEQ_HEADER,
   DLQ_SUBJECT_HEADER,
+  DatabaseHandle,
   ERR_VERSION,
   FEATURES,
   IncompatibleVersionError,
@@ -5893,6 +6051,7 @@ export {
   KV_HEADER,
   Kv,
   KvError,
+  KvStore,
   LdpError,
   LockError,
   MAX_DELAY_MS,
@@ -5918,6 +6077,7 @@ export {
   SEARCH_UNAVAILABLE,
   STATUS_HEADER,
   STATUS_NO_RESPONDERS,
+  ScheduleHandle,
   SearchError,
   SqlAnswerBuilder,
   SqlChunkDecoder,

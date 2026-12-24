@@ -164,7 +164,7 @@ export const MAX_DELAY_MS = 30 * 24 * 3600 * 1000;
 export const TICK_HEADER = 'ldp-tick';
 /** Header on a scheduled message: the schedule's name. */
 export const SCHEDULE_HEADER = 'ldp-schedule';
-/** Header carrying the source key-value name on a KV-published message. */
+/** Header carrying the source KV store name on a KV-published message. */
 export const KV_HEADER = 'ldp-kv';
 /** Header carrying the UTF-8 key on a KV-published message (see `KEY_BASE64_HEADER` for binary keys). */
 export const KEY_HEADER = 'ldp-key';
@@ -180,6 +180,9 @@ export const TIME_HEADER = 'ldp-time';
 export type KvEventOp = 'put' | 'delete' | 'expire' | 'evict';
 
 export interface KvEvent {
+  /** The KV store the entry is in. */
+  kvStore: string;
+  /** @deprecated The older name of `kvStore`. */
   kv: string;
   key: Uint8Array;
   keyText(): string;
@@ -231,6 +234,7 @@ export function parseKvEvent(msg: { headers: Headers } | Headers): KvEvent | nul
     key = new Uint8Array(Buffer.from(clean, 'base64'));
   }
   return {
+    kvStore: kv,
     kv,
     key,
     keyText: () => kvEventDecoder.decode(key),
@@ -309,7 +313,7 @@ export const SQL_CHUNK_ERR = 5;
 /** `SQL_CHUNK_ROW_PART` flag bit 0: this piece finishes the split row. */
 export const SQL_ROW_PART_FINAL = 1;
 
-/** Key-value / queue / lock reply error codes. */
+/** KV store / queue / lock reply error codes. */
 export const KV_NOT_FOUND = 1;
 export const KV_PERMISSION = 2;
 export const KV_CONFLICT = 3;
@@ -348,12 +352,12 @@ export interface NodeAddr {
   name: string;
   /** Its client addresses (`host:port`), in order of preference: tried in turn. */
   addrs: string[];
-  /** What the node runs: bits 1 key-values, 2 queues, 4 search, 8 db. */
+  /** What the node runs: bits 1 KV stores, 2 queues, 4 search, 8 db. */
   roles: number;
 }
 
 /**
- * Which node leads a key-value (1), queue (2), locks (3), database (4), or search group (5),
+ * Which node leads a KV store (1), queue (2), locks (3), database (4), or search group (5),
  * and which live nodes can serve stale reads or searches (`readers`).
  */
 export interface Route {
@@ -1070,7 +1074,7 @@ export interface SqlRowBatch {
   readonly rowsAffected: number;
 }
 
-/** Row-batch stream for a SQL query (`client.sqlStream`). */
+/** Row-batch stream for a SQL query (`client.db(name).sqlStream`). */
 export interface SqlStream extends AsyncIterable<SqlRowBatch> {
   /** Open transaction session id, populated once the stream finishes. */
   readonly session: string | undefined;
