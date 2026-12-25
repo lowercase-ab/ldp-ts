@@ -182,8 +182,6 @@ export type KvEventOp = 'put' | 'delete' | 'expire' | 'evict';
 export interface KvEvent {
   /** The KV store the entry is in. */
   kvStore: string;
-  /** @deprecated The older name of `kvStore`. */
-  kv: string;
   key: Uint8Array;
   keyText(): string;
   op: KvEventOp;
@@ -235,7 +233,6 @@ export function parseKvEvent(msg: { headers: Headers } | Headers): KvEvent | nul
   }
   return {
     kvStore: kv,
-    kv,
     key,
     keyText: () => kvEventDecoder.decode(key),
     op,

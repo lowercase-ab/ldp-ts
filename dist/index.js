@@ -138,12 +138,11 @@ function resolveQuery(q) {
 // clients/ts/src/provision.ts
 function provisionContainerNames(opts) {
   const namesOf = (v) => !v ? [] : Array.isArray(v) ? [...v] : Object.keys(v);
-  const kvStores = [...new Set([...namesOf(opts.kvStores), ...namesOf(opts.kvs)])];
+  const kvStores = namesOf(opts.kvStores);
   return {
     databases: namesOf(opts.databases),
     catalogs: namesOf(opts.catalogs),
     kvStores,
-    kvs: kvStores,
     queues: opts.queues ? Object.keys(opts.queues) : []
   };
 }
@@ -156,7 +155,7 @@ function entriesOf(v) {
 }
 async function runProvision(client, opts) {
   const kvStores = [];
-  const report = { databases: [], catalogs: [], kvStores, kvs: kvStores, queues: [] };
+  const report = { databases: [], catalogs: [], kvStores, queues: [] };
   for (const [name, spec] of entriesOf(opts.databases)) {
     const res = await client._ensureDatabase(name, spec);
     report.databases.push({ name, applied: res.applied, database: res.database });
@@ -165,9 +164,9 @@ async function runProvision(client, opts) {
     const res = await client._ensureCatalog(name, spec);
     report.catalogs.push({ name, applied: res.applied, catalog: res.catalog });
   }
-  for (const [name, spec] of [...entriesOf(opts.kvStores), ...entriesOf(opts.kvs)]) {
+  for (const [name, spec] of entriesOf(opts.kvStores)) {
     const res = await client._ensureKv(name, spec);
-    kvStores.push({ name, applied: res.applied, kvStore: res.kv, kv: res.kv });
+    kvStores.push({ name, applied: res.applied, kvStore: res.kvStore });
   }
   for (const [name, spec] of Object.entries(opts.queues ?? {})) {
     const res = await client._ensureQueue(name, spec);
@@ -195,9 +194,6 @@ class NamespaceAdmin {
   }
   deleteKvStore(name) {
     return this.client._deleteKv(name);
-  }
-  deleteKv(name) {
-    return this.deleteKvStore(name);
   }
   deleteQueue(name) {
     return this.client._deleteQueue(name);
@@ -372,7 +368,6 @@ function parseKvEvent(msg) {
   }
   return {
     kvStore: kv,
-    kv,
     key,
     keyText: () => kvEventDecoder.decode(key),
     op,
@@ -3087,18 +3082,6 @@ class QueueHandle {
   consumer(name) {
     return new Consumer(this.client, this.name, name);
   }
-  setConsumerControls(consumer, controls) {
-    return this.consumer(consumer).setControls(controls);
-  }
-  pauseConsumer(consumer) {
-    return this.consumer(consumer).pause();
-  }
-  resumeConsumer(consumer) {
-    return this.consumer(consumer).resume();
-  }
-  deleteConsumer(consumer) {
-    return this.consumer(consumer).delete();
-  }
 }
 var I64_MIN2 = -(1n << 63n);
 var I64_MAX2 = (1n << 63n) - 1n;
@@ -3184,7 +3167,6 @@ class KvStore {
     return this.client._kvBatch(this.name, writes, opts);
   }
 }
-var Kv = KvStore;
 
 class WrappedKvValue {
   version;
@@ -4273,12 +4255,6 @@ class Client {
   kvStore(name) {
     return new KvStore(this, name);
   }
-  kv(name) {
-    return this.kvStore(name);
-  }
-  kvBatch(items, opts) {
-    return this._kvBatch(items[0]?.kv ?? "", items, opts);
-  }
   async _kvBatch(store, items, opts) {
     if (items.length === 0)
       throw new KvError("a batch has 1 to 1000 writes", 6);
@@ -4287,15 +4263,12 @@ class Client {
       const value = item.value === undefined || item.value === null ? null : typeof item.value === "string" ? utf82.encode(item.value) : item.value;
       const h = item.headers;
       const headers = !h ? EMPTY_HEADERS : Array.isArray(h) ? h : Object.entries(h);
-      return { kv: item.kv ?? store, key, headers, value, expect: item.expect, ttl: wholeSecs("ttlSecs", item.ttlSecs) };
+      return { kv: store, key, headers, value, expect: item.expect, ttl: wholeSecs("ttlSecs", item.ttlSecs) };
     });
     const reply = await this.kvRequest(store, { op: "batch", items: wireItems, sync: opts?.sync }, false);
     if (reply.kind !== "versions")
       throw new KvError("unexpected reply", 0);
     return reply.versions;
-  }
-  consumer(queue, name) {
-    return this.queue(queue).consumer(name);
   }
   async publishStored(subject, payload = EMPTY_BYTES, opts) {
     if (this.closed)
@@ -4719,30 +4692,6 @@ class Client {
   db(name) {
     return new DatabaseHandle(this, name);
   }
-  outboxStatus(database) {
-    return this.db(database).outboxStatus();
-  }
-  syncStatus(database) {
-    return this.db(database).syncsStatus();
-  }
-  syncsStatus(database) {
-    return this.db(database).syncsStatus();
-  }
-  waitOutbox(database, opts) {
-    return this.db(database).waitOutbox(opts);
-  }
-  waitSync(database, sync, opts) {
-    return this.db(database).waitSync(sync, opts);
-  }
-  sql(database, query, values, opts) {
-    return this.db(database).sql(query, values, opts);
-  }
-  sqlStream(database, query, values, opts) {
-    return this.db(database).sqlStream(query, values, opts);
-  }
-  sqlStreamStale(database, query, values, opts) {
-    return this.db(database).sqlStreamStale(query, values, opts);
-  }
   get namespace() {
     return this.opts.namespace;
   }
@@ -4767,7 +4716,7 @@ class Client {
       throw new ResourceError(answer.status, extractAnswerError(answer));
     const data = answer.json();
     const kvStore = parseKvInfo(data.kvStore ?? {});
-    return { applied: parseApplied(data.applied), kvStore, kv: kvStore };
+    return { applied: parseApplied(data.applied), kvStore };
   }
   async listKvStores() {
     const answer = await this.adminRequest("GET", "/kv-stores");
@@ -4775,9 +4724,6 @@ class Client {
       throw new ResourceError(answer.status, extractAnswerError(answer));
     const data = answer.json();
     return (data.kvStores ?? []).map(parseKvInfo);
-  }
-  listKvs() {
-    return this.listKvStores();
   }
   async _deleteKv(name) {
     const answer = await this.adminRequest("DELETE", `/kv-stores/${pathSegment(name)}`);
@@ -5565,21 +5511,6 @@ class Client {
     const data = answer.json();
     return (data.schedules ?? []).map(parseScheduleInfo);
   }
-  ensureSchedule(name, spec) {
-    return this.schedule(name).ensure(spec);
-  }
-  deleteSchedule(name) {
-    return this.schedule(name).delete();
-  }
-  pauseSchedule(name) {
-    return this.schedule(name).pause();
-  }
-  resumeSchedule(name) {
-    return this.schedule(name).resume();
-  }
-  runSchedule(name) {
-    return this.schedule(name).run();
-  }
   subscribe(pattern, handler) {
     if (this.closed)
       throw new ClosedError("the client is closed");
@@ -6049,7 +5980,6 @@ export {
   KEY_BASE64_HEADER,
   KEY_HEADER,
   KV_HEADER,
-  Kv,
   KvError,
   KvStore,
   LdpError,
